@@ -150,10 +150,10 @@ pub fn url_span(
             while s < i && !chars[s].is_ascii_alphabetic() {
                 s += 1;
             }
-            // 另起一条 URL:scheme 在段首或紧跟 `,` `;`(并列的两条),且 `://`
+            // 另起一条 URL:scheme 在段首或紧跟 `,` `;` `:`(并列的两条、「发布页:https://…」),且 `://`
             // 后还有字。嵌在路径/查询串里的(`/web/2020/https://…`、
             // `?u=https://…`)是外层 URL 的一部分(复核)。
-            let fresh = s == 0 || matches!(chars[s - 1], ',' | ';');
+            let fresh = s == 0 || matches!(chars[s - 1], ',' | ';' | ':');
             if s < i && fresh && i + 3 < chars.len() {
                 starts.push(s);
             }
@@ -364,6 +364,23 @@ mod tests {
         let want = Some(((0, 0), (0, url.len() - 1)));
         for col in [0, 3, 10, 30, url.len() - 1] {
             assert_eq!(url_span(&g, 0, col), want, "点在第 {col} 列");
+        }
+    }
+
+    /// 实报:`发布页:https://…` 里 `:` 也是 URL 字符,会并进段首,scheme 不在段首
+    /// 被当成嵌套 URL,双击只得 `//github.com/…`。自证会变红:去掉 `fresh` 里的 `':'`。
+    #[test]
+    fn a_url_right_after_a_colon_still_takes_its_scheme() {
+        let line = "发布页:https://github.com/a/b/tag/v0.1.27";
+        let g = grid(80, &[line]);
+        let s = line.chars().position(|c| c == 'h').unwrap();
+        let e = line.chars().count() - 1;
+        for col in [s, s + 9, e] {
+            assert_eq!(
+                url_span(&g, 0, col),
+                Some(((0, s), (0, e))),
+                "点在第 {col} 列"
+            );
         }
     }
 
