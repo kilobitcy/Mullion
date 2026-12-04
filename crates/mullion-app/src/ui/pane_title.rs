@@ -231,6 +231,12 @@ fn rehost_id(id: PaneId) -> egui::Id {
 fn project_id(id: PaneId) -> egui::Id {
     egui::Id::new(("pane_title_project", id.0))
 }
+/// F387:与标题条同款的 `×` 关闭按钮,给标题条之外的面板用(文件侧栏)。
+/// 外观与命中逻辑只此一份,不在别处另画一个对不上的。
+pub(crate) fn close_button(ui: &mut egui::Ui, id: egui::Id, t: &Theme) -> egui::Response {
+    small_action_button(ui, id, Mark::Glyph("×"), t)
+}
+
 /// F298:状态段里「国家」那一格的 id,点它触发重取。
 fn country_id(id: PaneId) -> egui::Id {
     egui::Id::new(("pane_title_country", id.0))

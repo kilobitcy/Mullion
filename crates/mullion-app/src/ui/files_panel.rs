@@ -2879,6 +2879,11 @@ fn pressed_inside(ui: &egui::Ui, rect: egui::Rect) -> bool {
     ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect)
 }
 
+/// F387:侧栏 `×` 的固定 id,测试靠它 `read_response` 取回矩形去点。
+fn sidebar_close_id() -> egui::Id {
+    egui::Id::new("files_sidebar_close")
+}
+
 #[allow(clippy::too_many_arguments)] // 同 `show`/`content`:一帧要画的东西天然多
 pub fn sidebar(
     ctx: &egui::Context,
@@ -2896,6 +2901,7 @@ pub fn sidebar(
 ) -> (Option<FileAction>, Option<FileAction>) {
     let mut out = (None, None);
     let mut hit: Option<PanelColumn> = None;
+    let mut close = false;
     let default_w = if ui_state.files_sidebar_w > 0.0 {
         ui_state.files_sidebar_w
     } else {
@@ -2919,6 +2925,22 @@ pub fn sidebar(
         )
         .show(ctx, |ui| {
             annotate::mark(ui.ctx(), "文件侧栏", ui.max_rect());
+            // F387:侧栏顶部一条窄头,右端放与分屏标题条同款的 `×`。从前关侧栏只有
+            // 快捷键和菜单两个入口。先画头、再取 `available_height`,上下两栏的
+            // 4:6 比例按扣掉头之后的高度算。
+            // 必须 `allocate_ui_with_layout` 限高:裸 `with_layout` 会吃掉整个可用矩形,
+            // 下面两栏就没有高度了。
+            let head = egui::vec2(ui.available_width(), ROW_H);
+            ui.allocate_ui_with_layout(
+                head,
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let r = crate::ui::pane_title::close_button(ui, sidebar_close_id(), t)
+                        .on_hover_text("关闭文件面板");
+                    annotate::mark(ui.ctx(), "文件侧栏/关闭按钮", r.rect);
+                    close = r.clicked();
+                },
+            );
             let h = ui.available_height();
             // A3:比例**跟着远端走,不跟着位置走** —— 侧栏是「终端为主 +
             // 文件为辅」的场景,辅助视图里远端才是主体。所以上面(本地)0.4、
@@ -3016,6 +3038,10 @@ pub fn sidebar(
     // 以后要做「宽度按会话记住」,光把值存进这个字段不够 —— 得连带清掉
     // egui memory 里对应的 `PanelState`,否则改了也看不见。
     ui_state.files_sidebar_w = resp.response.rect.width();
+    // F387:点 `×` = 关侧栏,与菜单里「文件面板」开关走同一个字段。
+    if close {
+        ui_state.files_sidebar_open = false;
+    }
     // F59:把外框矩形留给下一帧的拖出交接判据(见 `UiState::files_panel_rect`)。
     ui_state.files_panel_rect = Some(resp.response.rect);
     // F199:点了哪一栏就切到哪一栏,并告诉 `app.rs` 键盘焦点该跟到面板上。
@@ -8181,6 +8207,60 @@ mod tests {
             "侧栏:本地栏该占约四成高度(0.4:0.6 里的 0.4),实际本地 {} / 总高 {}",
             local2.height(),
             total.height()
+        );
+    }
+
+    /// F387:点侧栏头上的 `×` 把 `files_sidebar_open` 置 false,且不顺带触发任何文件动作。
+    ///
+    /// 自证会变红:删掉 `sidebar()` 末尾 `if close { .. }` 那段。
+    #[test]
+    fn clicking_the_sidebar_close_button_closes_the_sidebar() {
+        let t = crate::theme::MULLION_DARK;
+        let ctx = egui::Context::default();
+        let mut ui_state = crate::ui::UiState {
+            files_sidebar_open: true,
+            ..Default::default()
+        };
+        let mut frame = PanelFrame::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 700.0));
+        let base = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let run =
+            |input: egui::RawInput, frame: &mut PanelFrame, ui_state: &mut crate::ui::UiState| {
+                let mut acts = (None, None);
+                let _ = ctx.run(input, |ctx| {
+                    acts = sidebar(
+                        ctx, &t, ui_state, 7, true, frame, 0, &mut false, None, None, None,
+                    );
+                });
+                acts
+            };
+        for _ in 0..3 {
+            run(base(), &mut frame, &mut ui_state);
+        }
+        assert!(ui_state.files_sidebar_open, "前提:默认是开着的");
+        let pos = ctx
+            .read_response(sidebar_close_id())
+            .expect("侧栏头上该有 × 按钮")
+            .rect
+            .center();
+        let mut input = base();
+        input.events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let acts = run(input, &mut frame, &mut ui_state);
+        assert!(!ui_state.files_sidebar_open, "点 × 没关侧栏");
+        assert!(
+            acts.0.is_none() && acts.1.is_none(),
+            "点 × 不该触发文件动作"
         );
     }
 
