@@ -226,6 +226,7 @@ async fn remote_forward_pipes_a_server_initiated_connection_to_the_local_target(
             bind: "127.0.0.1",
             port: 18080,
             target: ("127.0.0.1".into(), echo.port()),
+            on_target: Arc::new(|_| {}),
         },
         dial_to(sshd),
         on_state,
@@ -251,6 +252,61 @@ async fn remote_forward_pipes_a_server_initiated_connection_to_the_local_target(
     );
 }
 
+/// 本机目标连不上时必须**报出来**,而不是静默关掉回连。
+///
+/// 实报(2026-12-07):隧道的本地目标端口填错,远端每次连进来都在 2 秒后被
+/// 关掉、一个字节没有,而隧道行一直显示「运行中」—— 用户只能在远端看到
+/// 上层协议的 `protocol fault`,Mullion 这边零提示。隧道本身不判死(远端还在
+/// 侦听,本机服务起来后下一次回连就通),所以走的是旁路上报,不是 `Failed`。
+///
+/// 自证会变红:把 `serve_remote` 里连接失败分支的上报删掉 → 等不到那条通知。
+#[tokio::test]
+async fn remote_forward_reports_a_local_target_that_refuses_the_connection() {
+    // 占一个端口再放掉:拿到一个此刻确定没人侦听的端口号。
+    let dead = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed).await;
+    let (seen, on_state) = sink();
+    let faults: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let f = faults.clone();
+
+    let _handle = spawn_tunnel(
+        Forward::Remote {
+            bind: "127.0.0.1",
+            port: 18082,
+            target: ("127.0.0.1".into(), dead),
+            on_target: Arc::new(move |fault| f.lock().unwrap().push(fault)),
+        },
+        dial_to(sshd),
+        on_state,
+    );
+
+    let got = { || !faults.lock().unwrap().is_empty() };
+    assert!(
+        wait_for(got).await,
+        "本机目标连不上却没有任何上报,状态轨迹: {:?}",
+        seen.lock().unwrap()
+    );
+    let first = faults.lock().unwrap()[0].clone();
+    let why = first.expect("第一条上报应当是故障,不是「恢复」");
+    assert!(
+        why.contains(&format!("127.0.0.1:{dead}")),
+        "上报要点名是哪个本机目标,实际: {why}"
+    );
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, TunnelState::Failed(_))),
+        "本机目标连不上不该把整条隧道判死,状态轨迹: {:?}",
+        seen.lock().unwrap()
+    );
+}
+
 /// 服务端拒绝 `tcpip-forward`(远端端口被占 / `AllowTcpForwarding no`)时,
 /// **第一次就停**,不进退避。
 ///
@@ -268,6 +324,7 @@ async fn remote_forward_denied_by_the_server_gives_up_without_retrying() {
             bind: "127.0.0.1",
             port: 18081,
             target: ("127.0.0.1".into(), 1),
+            on_target: Arc::new(|_| {}),
         },
         dial_to(sshd),
         on_state,

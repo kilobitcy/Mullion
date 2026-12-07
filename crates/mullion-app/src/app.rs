@@ -201,6 +201,12 @@ pub enum UserEvent {
         id: mullion_store::TunnelId,
         state: mullion_ssh::tunnel::TunnelState,
     },
+    /// 远程转发的本机目标连不上了(`Some(原因)`)或又连上了(`None`)。只在两者
+    /// 之间跃迁时来一条(`mullion_ssh::tunnel::TargetSink`),过期判据同上。
+    TunnelTarget {
+        id: mullion_store::TunnelId,
+        fault: Option<String>,
+    },
     /// F50/D6:侧栏的 sftp channel 开好了(或者没开成)——蹭会话已建立的连接
     /// (`SftpClient::open` 签名里没有网络参数),登录目录已 `canonicalize(".")`
     /// 过。`generation` 是 S1 路由键:按它找属主标签,不用活动标签接
@@ -2762,6 +2768,8 @@ pub struct App {
     /// F111/F114:已启动的隧道。**必须挂在 `App` 上** —— `TunnelHandle` 一
     /// Drop 就停隧道,放进临时变量等于隧道刚起来就被停掉。
     tunnels: crate::tunnels::TunnelRuntime,
+    /// 运行中的远程转发里,本机目标此刻连不上的那些(隧道行改黄并写明)。
+    tunnel_target_faults: crate::tunnels::TargetFaults,
     /// F6/设计 D23:用户想把键盘焦点放在哪一侧(终端 / 文件面板)。**只是意愿,
     /// 不是这一帧的真实生效值**——能否兑现取决于面板此刻在不在(见
     /// `effective_focus` 按上下文夹紧的说明)。默认终端,与迁移前行为一致。
@@ -3526,6 +3534,7 @@ impl App {
             project_others: Vec::new(),
             launcher_history: None,
             tunnels: Default::default(),
+            tunnel_target_faults: Default::default(),
             focus: shell::input_route::Focus::default(),
             // F56:默认 4 条并发。可配 UI 是 D2-c 的欠账,先按设计定的默认值走。
             transfer: TransferState::new(),
@@ -13693,6 +13702,12 @@ impl App {
                 bind: mullion_ssh::tunnel::remote_bind_address(expose),
                 port: rec.listen_port,
                 target: (target_host, target_port),
+                on_target: {
+                    let proxy = self.proxy.clone();
+                    Arc::new(move |fault| {
+                        let _ = proxy.send_event(UserEvent::TunnelTarget { id, fault });
+                    })
+                },
             },
         };
         // 首连允许弹 TOFU 窗;重连只信已知主机(设计 S3)。后者用的
@@ -13906,6 +13921,7 @@ impl App {
             // 已经被停掉/删掉了,这是一条在途旧消息。
             return;
         };
+        self.tunnel_target_faults.on_state(id, &state);
         self.publish_tunnel_state(false);
         // F368:自动拉起的那条还没跑起来就挂了 → 停掉、重新发布(否则别的
         // 窗口一直显示「在另一个窗口连接中…」)、**不播** F115 toast(N 条
@@ -14540,6 +14556,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.accept_automation_done(generation, pane, outcome);
             }
             UserEvent::TunnelState { id, state } => self.accept_tunnel_state(id, state),
+            UserEvent::TunnelTarget { id, fault } => {
+                let tunnels = &self.tunnels;
+                if self
+                    .tunnel_target_faults
+                    .set(id, fault, |id| tunnels.state(id).is_some())
+                {
+                    mark_ui_dirty!(self.ui_dirty);
+                    self.request_ui_redraw();
+                }
+            }
             UserEvent::SftpOpened {
                 generation,
                 host_ix,
@@ -16101,6 +16127,7 @@ impl ApplicationHandler<UserEvent> for App {
                             let tunnels: &[mullion_store::TunnelRecord] =
                                 self.store.as_ref().map_or(&[], |s| s.tunnels());
                             let tunnel_states = self.tunnels.snapshot();
+                            let tunnel_faults = self.tunnel_target_faults.snapshot();
                             let projects: &[mullion_store::ProjectRecord] =
                                 self.store.as_ref().map_or(&[], |s| s.projects());
                             // F224/F276:每个项目一盏灯。**只在有人会看见时才算** ——
@@ -16181,6 +16208,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 known_hosts: known_hosts_guard.as_deref(),
                                 tunnels,
                                 tunnel_states: &tunnel_states,
+                                tunnel_faults: &tunnel_faults,
                                 tunnel_others: &self.tunnel_others,
                                 // F368:状态栏「N 条未自动启动」。
                                 tunnel_auto_failed: self
@@ -18942,6 +18970,7 @@ fn user_event_marks_dirty(e: &UserEvent) -> bool {
         | ProbeErr(_, _)
         | AutomationDone(_, _, _)
         | TunnelState { .. }
+        | TunnelTarget { .. }
         | SftpOpened { .. }
         | SftpListed { .. }
         | RevealStat { .. }

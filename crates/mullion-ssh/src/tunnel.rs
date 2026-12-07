@@ -224,6 +224,23 @@ async fn serve_dynamic(listener: &TcpListener, conn: &Arc<SshConnection>) -> Con
     }
 }
 
+/// 把逐条回连的「连上 / 没连上」压成跃迁。见 [`TargetSink`]。
+#[derive(Default)]
+struct TargetLatch {
+    faulty: std::sync::atomic::AtomicBool,
+}
+
+impl TargetLatch {
+    /// 喂一次结果(`Some(原因)` = 没连上)。返回 `Some(该上报的内容)` 仅当
+    /// 可达性变了;回连在各自的任务里并发跑,所以用 `swap` 而不是先读后写。
+    fn observe(&self, fault: Option<String>) -> Option<Option<String>> {
+        use std::sync::atomic::Ordering;
+        let now = fault.is_some();
+        let was = self.faulty.swap(now, Ordering::SeqCst);
+        (was != now).then_some(fault)
+    }
+}
+
 /// `-R` 的入站循环(F112):远端每来一个连接,本机去连 `target` 并对搬。
 ///
 /// 返回 = 接收端断了 = `ClientHandler` 连同 russh 的会话任务一起没了,
@@ -232,7 +249,10 @@ async fn serve_remote(
     rx: &mut tokio::sync::mpsc::Receiver<crate::session::ForwardedTcpip>,
     conn: &Arc<SshConnection>,
     target: &(String, u16),
+    on_target: &TargetSink,
 ) -> ConnectError {
+    // 每次(重)连一条新的:重连之后的第一次失败要重新报。
+    let latch = Arc::new(TargetLatch::default());
     while let Some(f) = rx.recv().await {
         // `into_stream()` 包的是 `ChannelCloseOnDrop`,流一 Drop 就发
         // CHANNEL_CLOSE —— 下面那条「连不上就 drop」的路径靠的就是它,
@@ -240,21 +260,42 @@ async fn serve_remote(
         let stream = f.channel.into_stream();
         let target = target.clone();
         let keepalive = conn.clone();
+        let (latch, on_target) = (latch.clone(), on_target.clone());
         tokio::spawn(async move {
             match tokio::net::TcpStream::connect((target.0.as_str(), target.1)).await {
                 Ok(sock) => {
+                    if let Some(report) = latch.observe(None) {
+                        on_target(report);
+                    }
                     let _ = pump_bidirectional(sock, stream).await;
                 }
                 // 本机连不上目标(服务没起、端口写错)= **这一次回连**的事。
                 // 关掉它继续等下一个,不判整条隧道死 —— 远端还在侦听,
                 // 用户把本机服务起起来之后下一次回连就通了。
-                Err(_) => drop(stream),
+                // 但必须报出来:不报的话隧道行一直写「运行中」,远端只看到
+                // 连接被原地关掉。
+                Err(e) => {
+                    let why = format!("本机目标 {}:{} 连不上:{e}", target.0, target.1);
+                    log::warn!("远程转发的回连被丢弃:{why}");
+                    if let Some(report) = latch.observe(Some(why)) {
+                        on_target(report);
+                    }
+                    drop(stream);
+                }
             }
             drop(keepalive);
         });
     }
     ConnectError::Io("SSH 连接已断开".to_string())
 }
+
+/// `-R` 的本机目标连不连得上。`Some(原因)` = 刚才那次回连没连上本机目标,
+/// `None` = 又连上了。**只在两者之间跃迁时报**,不是每条回连报一次。
+///
+/// 为什么是旁路而不是 [`TunnelState`] 的一档:隧道本身没坏 —— 远端还在侦听,
+/// 本机服务起来之后下一次回连就通,不该进退避、不该判 `Failed`。但不报的话
+/// 隧道行一直写「运行中」,而远端每次连进来都被原地关掉。
+pub type TargetSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// 这条隧道要「服务」什么。三种转发的差别全在这里,监管循环共用。
 pub enum Forward {
@@ -273,6 +314,8 @@ pub enum Forward {
         bind: &'static str,
         port: u16,
         target: (String, u16),
+        /// 本机目标连不连得上的旁路上报,见 [`TargetSink`]。
+        on_target: TargetSink,
     },
     /// `-D`:本机 listener 上跑 SOCKS5 服务端,目标由每条连接自己带。
     Dynamic { listener: TcpListener },
@@ -468,8 +511,8 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
                         Forward::Local { listener, target } =>
                             serve_local(listener, &conn, &target.0, target.1).await,
                         Forward::Dynamic { listener } => serve_dynamic(listener, &conn).await,
-                        Forward::Remote { target, .. } => match rx.as_mut() {
-                            Some(rx) => serve_remote(rx, &conn, target).await,
+                        Forward::Remote { target, on_target, .. } => match rx.as_mut() {
+                            Some(rx) => serve_remote(rx, &conn, target, on_target).await,
                             // 不可达:与 `want_forwarding` 是同一个判据。
                             None => ConnectError::Io("内部错误:远端转发没有接收端".to_string()),
                         },
@@ -514,6 +557,26 @@ mod tests {
     use super::*;
     use crate::known_hosts::Fingerprint;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 上报只在「好 ↔ 坏」跃迁时发生。逐条回连都报的话,一个每秒被探几十次
+    /// 的端口会把 GUI 事件循环一直叫醒(T3)。
+    #[test]
+    fn the_target_latch_reports_only_when_reachability_flips() {
+        let latch = TargetLatch::default();
+        assert_eq!(latch.observe(None), None, "一上来就通:没有可报的");
+        assert_eq!(
+            latch.observe(Some("拒绝".into())),
+            Some(Some("拒绝".into())),
+            "第一次连不上要报"
+        );
+        assert_eq!(latch.observe(Some("拒绝".into())), None, "连着失败不重复报");
+        assert_eq!(
+            latch.observe(None),
+            Some(None),
+            "恢复要报一次,否则提示永远挂着"
+        );
+        assert_eq!(latch.observe(None), None);
+    }
 
     #[test]
     fn backoff_is_bounded_exponential_and_gives_up() {

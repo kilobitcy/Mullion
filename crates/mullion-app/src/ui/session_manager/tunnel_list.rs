@@ -283,6 +283,30 @@ pub(crate) fn row_status(
     ("未启动".to_string(), Tone::Idle)
 }
 
+/// 远程转发的本机目标连不上时,把「运行中」那一行改成黄色并写明。
+///
+/// 只改**本窗口正在运行**的那一档:隧道已经在重连/已停止时,那条更重的状态
+/// 优先;提示本身也在离开运行中时作废(`tunnels::TargetFaults::on_state`)。
+pub(crate) fn with_target_fault(
+    status: (String, Tone),
+    state: Option<&TunnelState>,
+    faulty: bool,
+) -> (String, Tone) {
+    if faulty && matches!(state, Some(TunnelState::Running)) {
+        ("运行中,本机目标连不上".to_string(), Tone::Warn)
+    } else {
+        status
+    }
+}
+
+/// 这条隧道当前的「本机目标连不上」原因(悬停用)。
+pub(crate) fn target_fault(id: TunnelId, faults: &[(TunnelId, String)]) -> Option<&str> {
+    faults
+        .iter()
+        .find(|(fid, _)| *fid == id)
+        .map(|(_, why)| why.as_str())
+}
+
 /// 名称至少留这么宽才让状态文字留在第一行。名字本身更短就按名字实宽算。
 const NAME_MIN_W: f32 = 64.0;
 
@@ -302,6 +326,7 @@ pub(super) fn show(
     ui_state: &mut UiState,
     tunnels: &[TunnelRecord],
     states: &[(TunnelId, TunnelState)],
+    faults: &[(TunnelId, String)],
     others: &[mullion_store::OtherTunnel],
     sessions: &[SessionRecord],
     credentials: &[mullion_store::CredentialRecord],
@@ -353,7 +378,18 @@ pub(super) fn show(
                     ui.separator();
                 }
                 first = false;
-                row(ui, t, ui_state, rec, state, other, sessions, credentials);
+                let fault = target_fault(rec.id, faults);
+                row(
+                    ui,
+                    t,
+                    ui_state,
+                    rec,
+                    state,
+                    fault,
+                    other,
+                    sessions,
+                    credentials,
+                );
             }
         });
 }
@@ -372,6 +408,7 @@ fn row(
     ui_state: &mut UiState,
     rec: &TunnelRecord,
     state: Option<&TunnelState>,
+    fault: Option<&str>,
     other: Option<&mullion_store::OtherTunnel>,
     sessions: &[SessionRecord],
     credentials: &[mullion_store::CredentialRecord],
@@ -380,7 +417,7 @@ fn row(
     let (via, dangling) = via_line(rec, sessions, credentials);
     // F338:本实例自己有运行态就以它为准;没有才看别的实例。
     let (spec, other) = row_spec(dangling, state, other);
-    let (status, tone) = row_status(state, other);
+    let (status, tone) = with_target_fault(row_status(state, other), state, fault.is_some());
     let tone_color = match tone {
         Tone::Idle => theme::c32(t.fg_dimmer),
         Tone::Ok => theme::c32(t.ok),
@@ -393,6 +430,8 @@ fn row(
         );
         if let Some(o) = other {
             r.on_hover_text(other_hover(o, mullion_store::now_secs()));
+        } else if let (Some(why), Some(TunnelState::Running)) = (fault, state) {
+            r.on_hover_text(why);
         }
     };
 
@@ -960,7 +999,7 @@ mod tests {
         let run = |ctx: &egui::Context, ui_state: &mut UiState, input: egui::RawInput| {
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    show(ui, &t, ui_state, &tunnels, &[], &[], &[], &[]);
+                    show(ui, &t, ui_state, &tunnels, &[], &[], &[], &[], &[]);
                 });
             })
         };
@@ -1037,6 +1076,32 @@ mod tests {
     }
 
     /// F385:状态常驻。没启动 = 「未启动」灰档;本窗口运行态压过别的窗口;
+    /// 远程转发的本机目标连不上时,那一行不能还是绿色的「运行中」。
+    ///
+    /// 实报(2026-12-07):本地目标端口填错,远端连进来全被原地关掉,隧道行
+    /// 却一直绿着。自证会变红:让 `with_target_fault` 原样返回入参。
+    #[test]
+    fn a_running_tunnel_whose_local_target_refuses_is_a_warning_not_ok() {
+        let ok = row_status(Some(&TunnelState::Running), None);
+        let (text, tone) = with_target_fault(ok.clone(), Some(&TunnelState::Running), true);
+        assert_eq!(tone, Tone::Warn);
+        assert!(
+            text.contains("运行中") && text.contains("本机目标连不上"),
+            "实际: {text}"
+        );
+        assert_eq!(
+            with_target_fault(ok.clone(), Some(&TunnelState::Running), false),
+            ok,
+            "没有故障时不改"
+        );
+        let failed = row_status(Some(&TunnelState::Failed("x".into())), None);
+        assert_eq!(
+            with_target_fault(failed.clone(), Some(&TunnelState::Failed("x".into())), true),
+            failed,
+            "隧道已经停了:更重的那条状态优先,不被旧提示盖掉"
+        );
+    }
+
     /// 重连是黄、停止是红,两者不能同档(F114)。
     ///
     /// 自证会变红:把兜底改回不显示(返回空串),或把 `Reconnecting` 归进 `Danger`。
@@ -1087,7 +1152,7 @@ mod tests {
         let t = crate::theme::MULLION_DARK;
         ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &t, ui_state, tunnels, &[], &[], &[], &[]);
+                show(ui, &t, ui_state, tunnels, &[], &[], &[], &[], &[]);
             });
         })
     }

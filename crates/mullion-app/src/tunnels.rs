@@ -68,6 +68,49 @@ impl TunnelRuntime {
     }
 }
 
+/// 远程转发「本机目标连不上」的旁路提示(`mullion_ssh::tunnel::TargetSink`)。
+///
+/// 不并进 [`TunnelState`]:隧道本身仍是运行中 —— 端口徽标(F339)、跨实例
+/// 发布(F338)、状态栏计数都该照常把它算作在跑,只有那一行的文字和颜色要变。
+#[derive(Default)]
+pub struct TargetFaults {
+    by_id: BTreeMap<TunnelId, String>,
+}
+
+impl TargetFaults {
+    /// 收到一次上报(`None` = 恢复)。返回界面要不要重画。
+    ///
+    /// `is_live` 判这条隧道还在不在运行表里:已停掉的隧道,在途上报直接丢弃
+    /// (同 `TunnelRuntime::set_state` 的判据)。
+    pub fn set(
+        &mut self,
+        id: TunnelId,
+        fault: Option<String>,
+        is_live: impl Fn(TunnelId) -> bool,
+    ) -> bool {
+        if !is_live(id) {
+            return false;
+        }
+        match fault {
+            Some(why) => self.by_id.insert(id, why.clone()).as_ref() != Some(&why),
+            None => self.by_id.remove(&id).is_some(),
+        }
+    }
+
+    /// 隧道状态变了。离开 `Running` 提示即作废:重连回来之后是否仍连不上,
+    /// 由下一次回连重新报。
+    pub fn on_state(&mut self, id: TunnelId, state: &TunnelState) {
+        if !matches!(state, TunnelState::Running) {
+            self.by_id.remove(&id);
+        }
+    }
+
+    /// 每帧交给 UI 的快照。
+    pub fn snapshot(&self) -> Vec<(TunnelId, String)> {
+        self.by_id.iter().map(|(id, w)| (*id, w.clone())).collect()
+    }
+}
+
 /// 删掉某条会话时要顺手停掉的隧道。
 ///
 /// **这是安全属性,不是体验属性**(设计 D3):一条指向已删除会话的本机端口
@@ -863,6 +906,43 @@ mod tests {
             "只停这条会话名下、且确实在跑的那些"
         );
         assert!(tunnels_to_stop_on_session_delete(SessionId(9), &tunnels, &running).is_empty());
+    }
+
+    /// 「本机目标连不上」只在隧道**运行中**时有意义:一旦掉线重连/停止,那条
+    /// 提示就过期了 —— 重连回来之后是否仍连不上,要等下一次回连重新报。
+    ///
+    /// 自证会变红:去掉 `set_state` 里的清除 → 最后一条断言红(提示挂到下一次
+    /// 回连成功为止,而一条没人连的隧道可能永远等不到)。
+    #[test]
+    fn a_target_fault_lives_only_while_the_tunnel_is_running() {
+        let mut live = BTreeMap::new();
+        live.insert(TunnelId(1), TunnelState::Running);
+        let mut faults = TargetFaults::default();
+
+        assert!(faults.set(TunnelId(1), Some("连不上".into()), |id| live
+            .contains_key(&id)));
+        assert_eq!(faults.snapshot(), vec![(TunnelId(1), "连不上".to_string())]);
+        assert!(
+            !faults.set(TunnelId(9), Some("x".into()), |id| live.contains_key(&id)),
+            "已停掉的隧道,在途上报必须丢弃"
+        );
+        assert!(
+            faults.set(TunnelId(1), None, |id| live.contains_key(&id)),
+            "恢复要清掉"
+        );
+        assert!(faults.snapshot().is_empty());
+
+        faults.set(TunnelId(1), Some("连不上".into()), |id| {
+            live.contains_key(&id)
+        });
+        faults.on_state(TunnelId(1), &TunnelState::Running);
+        assert_eq!(faults.snapshot().len(), 1, "仍在运行中:提示留着");
+        let recon = TunnelState::Reconnecting {
+            attempt: 1,
+            retry_in: std::time::Duration::from_secs(1),
+        };
+        faults.on_state(TunnelId(1), &recon);
+        assert!(faults.snapshot().is_empty(), "离开运行中:提示作废");
     }
 
     #[test]

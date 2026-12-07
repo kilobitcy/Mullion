@@ -52,6 +52,7 @@ pub enum TunnelOut {
 pub struct View<'a> {
     pub tunnels: &'a [TunnelRecord],
     pub states: &'a [(TunnelId, TunnelState)],
+    pub faults: &'a [(TunnelId, String)],
     pub others: &'a [mullion_store::OtherTunnel],
     pub sessions: &'a [SessionRecord],
 }
@@ -65,8 +66,15 @@ pub fn area_id() -> egui::Id {
 fn status(
     t: &Theme,
     state: Option<&TunnelState>,
+    faulty: bool,
     other: Option<&mullion_store::OtherTunnel>,
 ) -> Option<(String, egui::Color32)> {
+    if faulty && matches!(state, Some(TunnelState::Running)) {
+        // 文案与隧道页那一行同源,两处不许各写各的。
+        let (text, _) =
+            tunnel_list::with_target_fault((String::new(), tunnel_list::Tone::Ok), state, true);
+        return Some((text, theme::c32(t.warn)));
+    }
     if let Some(text) = tunnel_list::state_label(state) {
         let color = match state {
             Some(TunnelState::Running) => t.ok,
@@ -163,8 +171,12 @@ fn row(
             ui.colored_label(theme::c32(t.fg_dimmer), "[自动]")
                 .on_hover_text("打开 Mullion 后自动启动(在隧道页改)");
         }
-        if let Some((text, color)) = status(t, state, other) {
-            ui.colored_label(color, text);
+        let fault = tunnel_list::target_fault(rec.id, v.faults);
+        if let Some((text, color)) = status(t, state, fault.is_some(), other) {
+            let r = ui.colored_label(color, text);
+            if let (Some(why), Some(TunnelState::Running)) = (fault, state) {
+                r.on_hover_text(why);
+            }
         }
         // 按钮顺排在行尾,不用 `right_to_left`:Area 宽度随内容自适应,右对齐
         // 会按可用宽度铺开(同下面 `separator` 的坑)。
@@ -253,6 +265,7 @@ mod tests {
             View {
                 tunnels: &self.tunnels,
                 states: &self.states,
+                faults: &[],
                 others: &self.others,
                 sessions: &self.sessions,
             }

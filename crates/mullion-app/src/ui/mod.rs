@@ -657,6 +657,9 @@ pub struct UiFrame<'a> {
     /// F111/F114:**已启动**的隧道各自的运行态。没启动的不在这里 ——
     /// 「不在表里」就是「没跑」,不额外造一个 `NotStarted` 变体。
     pub tunnel_states: &'a [(TunnelId, mullion_ssh::tunnel::TunnelState)],
+    /// 运行中的远程转发里,本机目标此刻连不上的那些及原因。隧道仍算在跑,
+    /// 只有那一行的文字和颜色要变(见 `tunnels::TargetFaults`)。
+    pub tunnel_faults: &'a [(TunnelId, String)],
     /// F338:**别的实例**里正在跑的隧道(只读,来自 `tunnel-state/` 目录)。
     pub tunnel_others: &'a [mullion_store::OtherTunnel],
     /// F368:自动拉起后被静默停掉的条数(状态栏标红并说出条数)。
@@ -1157,6 +1160,7 @@ pub fn build_ui(
             frame.credentials,
             frame.tunnels,
             frame.tunnel_states,
+            frame.tunnel_faults,
             frame.tunnel_others,
             frame.store_available,
             frame.secret_presence,
@@ -1279,6 +1283,7 @@ pub fn build_ui(
         tunnel_popup::View {
             tunnels: frame.tunnels,
             states: frame.tunnel_states,
+            faults: frame.tunnel_faults,
             others: frame.tunnel_others,
             sessions: frame.sessions,
         },
@@ -1714,6 +1719,7 @@ mod tests {
             known_hosts: None,
             tunnels: &[],
             tunnel_states: &[],
+            tunnel_faults: &[],
             tunnel_others: &[],
             tunnel_auto_failed: 0,
             store_available: false,
