@@ -259,7 +259,6 @@ impl WinLinks {
 }
 
 /// 端口顺延候选:2222 起共 20 个(2222..=2241)。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn port_candidates() -> impl Iterator<Item = u16> {
     2222..2242
 }
@@ -275,7 +274,6 @@ pub enum SetupParamError {
 }
 
 /// 校验 Windows SID:整串 `^S-1-\d+(-\d+)+$`,不含任何空白/引号。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn validate_sid(s: &str) -> Result<&str, SetupParamError> {
     let Some(rest) = s.strip_prefix("S-1-") else {
         return Err(SetupParamError::BadSid);
@@ -293,7 +291,6 @@ pub fn validate_sid(s: &str) -> Result<&str, SetupParamError> {
 }
 
 /// 校验 Windows 用户名:1..=64 个 `[A-Za-z0-9._ -]`,首尾不得为空格。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn validate_win_user(s: &str) -> Result<&str, SetupParamError> {
     let ok = (1..=64).contains(&s.len())
         && s.bytes()
@@ -316,7 +313,6 @@ fn validate_node_tag(s: &str) -> Result<&str, SetupParamError> {
 }
 
 /// 解析 `ssh_host_ed25519_key.pub` 的内容:取首行,走 `validate_pubkey`,返回规整串。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn parse_host_pub(text: &str) -> Result<String, PubKeyError> {
     validate_pubkey(text.lines().next().unwrap_or(""))
 }
@@ -335,7 +331,6 @@ pub struct SetupParams {
 /// 为什么包一层:`win-setup.ps1` 以 `param(...)` 开头(手工 `-File` 用法要它),而 param 块只能是
 /// 脚本块的第一条语句,直接接在赋值语句后面不成立;包成脚本块再按参数调用,两种用法共用同一份正文。
 /// 正文开头的 UTF-8 BOM(`include_str!` 会带上)要剥掉:它进了脚本块中间就不再是 BOM,而是一个怪字符。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn elevated_script(p: &SetupParams, body: &str) -> Result<String, SetupParamError> {
     let pubkey = validate_pubkey(&p.pubkey).map_err(SetupParamError::BadPubkey)?;
     let tag = validate_node_tag(&p.node_tag)?;
@@ -350,7 +345,6 @@ pub fn elevated_script(p: &SetupParams, body: &str) -> Result<String, SetupParam
 
 /// UTF-16LE → base64(`powershell -EncodedCommand` 的格式)。
 /// 结果 > 30_000 字符 → Err,免得 Windows 静默截断命令行。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn encoded_command(script: &str) -> Result<String, SetupParamError> {
     use base64::Engine as _;
     let raw: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -367,7 +361,6 @@ pub const HOST_PUB_FP_HEADER: &str = "# mullion-win host-pub-fp: ";
 pub const HOST_PUB_FP_LEN: usize = 16;
 
 /// 主机公钥(`ssh-ed25519 <base64>`)的指纹:base64 体的后 16 个字符。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn host_pub_fp(host_pub: &str) -> String {
     let body = host_pub.split_whitespace().nth(1).unwrap_or("");
     let skip = body.len().saturating_sub(HOST_PUB_FP_LEN);
@@ -382,7 +375,6 @@ pub struct ExistingCfg {
 }
 
 /// 从 `mullion-win.config` 文本解析指纹头注释与 `Port` 行;缺任一项返回 None。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn parse_existing_cfg(text: &str) -> Option<ExistingCfg> {
     let mut fp = None;
     let mut port = None;
@@ -418,7 +410,6 @@ pub enum Conflict {
 }
 
 /// 对照节点上现有配置与本次要连的这台 Windows(`our_host_pub` 为 `ssh-ed25519 <base64>`)。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn conflict_verdict(
     existing: Option<&ExistingCfg>,
     our_host_pub: &str,
@@ -441,7 +432,7 @@ pub fn conflict_verdict(
 }
 
 /// 开启成功后给用户复制的 CLAUDE.md 文字(不自动写)。通用文案,不含端口/用户名。
-#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+#[cfg_attr(not(test), allow(dead_code))] // C3 接入
 pub fn claude_md_snippet() -> &'static str {
     "## Windows 执行权(win)\n\
      本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。连接由 Mullion 在用户开启后临时建立,\
