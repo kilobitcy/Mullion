@@ -31,6 +31,15 @@ win/ssh ─► 127.0.0.1:2222 ══Mullion -R══► 127.0.0.1:22 sshd(Sessio
   联动 sshd 的隧道不能勾自动启动(两者互斥)。
 - 节点拿到的是**管理员令牌**(实测 High Mandatory Level),不是受限令牌。隧道断线自动重连时,sshd 权限会自动恢复。
 
+## 一键开启(F402,首选路径;开发中)
+
+在 Mullion 里对 pane 右键「开启 Windows 连接」即可,下面「装配」一节的手工步骤降为备选。涉及脚本的变化(C1 已落地、C2/C3 接线后生效):
+
+- `win-setup.ps1` 新增 `-NodeTag`(公钥标记 `mullion-win:<NodeTag>`,每节点一行互不覆盖)、`-GrantSid`(SDDL 授给 Mullion 运行账户,提权身份不符则拒绝)、`-AuthorizeOnly`(只登记公钥,要求 sshd 已装)。一键路径由 Mullion 经 `-EncodedCommand` 提权运行,脚本不落盘;手工 `-File -PubKey ...` 旧用法仍可用。
+- `win-teardown.ps1` 删除所有 `mullion-win` / `mullion-win:<tag>` 标记的公钥。
+- 节点侧 `win` 默认读 `~/.ssh/mullion-win.config`(`WIN_SSH_CONFIG` 可覆盖),新增 `win get <远端> [本地]` / `win put <本地> [远端]`,取代裸 `scp win:`。
+- 以上 PowerShell 改动未经解析器/实机验证,见 Release 人工验收清单。
+
 ## 装配(一次性)
 
 **1. 节点:生成专用密钥**(不要复用节点上已有的密钥)
