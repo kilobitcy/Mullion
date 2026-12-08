@@ -62,6 +62,14 @@ pub fn port_denied(msg: &str) -> bool {
     msg.contains("远端拒绝在端口")
 }
 
+/// 用户「取消开启」产出的 Abort 原因。
+const CANCELLED: &str = "已取消";
+
+/// 这条 Abort 是不是用户自己取消的(App 据此给提示条而不是错误卡片)。
+pub fn is_user_cancel(reason: &str) -> bool {
+    reason == CANCELLED
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub mode: Result<EnsureMode, String>,
@@ -195,7 +203,7 @@ impl Flow {
             return Act::Idle;
         }
         if ev == Ev::Cancel {
-            return self.abort("已取消".into());
+            return self.abort(CANCELLED.into());
         }
         match (self.stage.clone(), ev) {
             (Stage::NodeKey, Ev::NodeKey(r)) => match r {
@@ -788,6 +796,23 @@ mod tests {
         // 起步阶段同样可取消
         let (mut g, _) = Flow::start(ctx());
         assert!(matches!(g.on(Ev::Cancel), Act::Abort { .. }));
+    }
+
+    /// (c):App 凭 `is_user_cancel` 区分「用户取消」(提示条)与真失败(错误卡片)。
+    #[test]
+    fn only_the_cancel_abort_counts_as_user_cancel() {
+        let (mut f, _) = Flow::start(ctx());
+        match f.on(Ev::Cancel) {
+            Act::Abort { reason } => assert!(is_user_cancel(&reason), "{reason}"),
+            a => panic!("{a:?}"),
+        }
+        let (mut g, _) = Flow::start(ctx());
+        up_to_installed(&mut g);
+        match g.on(Ev::SelfChecked(SelfCheck::Other("boom".into()))) {
+            Act::Abort { reason } => assert!(!is_user_cancel(&reason), "{reason}"),
+            a => panic!("{a:?}"),
+        }
+        assert!(!is_user_cancel("隧道已断开:已取消"));
     }
 
     #[test]

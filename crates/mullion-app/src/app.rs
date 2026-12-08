@@ -14083,7 +14083,13 @@ impl App {
                 Act::Abort { reason } => {
                     self.win_open.remove(node);
                     self.win_link_stop(node);
-                    self.ui.set_error(format!("开启 Windows 连接失败:{reason}"));
+                    // 用户自己取消不是失败:只给提示条
+                    if crate::win_open::is_user_cancel(&reason) {
+                        self.ui
+                            .set_toast(crate::ui::toast::Kind::Warn, "已取消开启 Windows 连接");
+                    } else {
+                        self.ui.set_error(format!("开启 Windows 连接失败:{reason}"));
+                    }
                 }
             }
             return;
@@ -28370,8 +28376,11 @@ mod tests {
     /// 开启流程的任何代码都不直接 `win_links.stopped(`。漏斗同时收掉在途的开启流程
     /// (pane 在开启中离开时,流程不再挂着等永远不来的事件)。
     ///
+    /// (c)用户取消(`is_user_cancel`)只给 Warn 提示条,不弹错误卡片。
+    ///
     /// 自证会变红:`Act::Abort` 臂里删掉 `win_link_stop`;在开启流程里直接调
-    /// `self.win_links.stopped(`;或漏斗里删掉 `self.win_open.remove(node)`。
+    /// `self.win_links.stopped(`;或漏斗里删掉 `self.win_open.remove(node)`;
+    /// 或 Abort 臂去掉取消分支、一律 `set_error`。
     #[test]
     fn abort_always_goes_through_the_single_stop_funnel() {
         let src = strip_comments(prod_src());
@@ -28379,6 +28388,16 @@ mod tests {
         let abort = arm_of(body, "Act::Abort { reason }");
         assert!(abort.contains("self.win_link_stop(node);"), "中止没走漏斗");
         assert!(abort.contains("set_error("), "中止没告诉用户原因");
+        // 用户自己取消不是失败:走 Warn 提示条,不弹「开启失败」错误卡片
+        let cancel = abort
+            .find("crate::win_open::is_user_cancel(&reason)")
+            .expect("中止没区分用户取消");
+        let warn = abort
+            .find("set_toast(crate::ui::toast::Kind::Warn, \"已取消开启 Windows 连接\")")
+            .expect("用户取消没给提示条");
+        let err = abort.find("set_error(").unwrap();
+        assert!(cancel < warn && warn < err, "取消分支须在错误卡片之前判掉");
+        assert_eq!(abort.matches("set_error(").count(), 1);
         for f in [
             "fn drive_win_open(",
             "fn feed_win_open(",
