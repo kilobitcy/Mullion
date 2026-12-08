@@ -392,6 +392,7 @@ mod tests {
         f.others.push(mullion_store::OtherTunnel {
             tunnel: TunnelId(1),
             state: mullion_store::RemoteTunnelState::Running,
+            links_host_sshd: false,
             pid: 42,
             started_at: 0,
             instance: String::new(),

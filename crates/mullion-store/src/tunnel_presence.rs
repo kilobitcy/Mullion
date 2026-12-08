@@ -16,8 +16,11 @@
 //! ```text
 //! <写入时刻 Unix 秒>
 //! <pid> <本实例启动时刻 Unix 秒>
-//! <隧道 id> <状态标签>      ← 每条在跑的隧道一行
+//! <隧道 id> <状态标签> [sshd]   ← 每条在跑的隧道一行
 //! ```
+//!
+//! 行尾的 `sshd`(F401)= 这条隧道本轮联动了本机 sshd。旧版解析只取前两个词,
+//! 多出来的词被忽略;旧版写的行没有它,读成「不联动」—— 旧版本来就不支持联动,正确。
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +32,9 @@ pub const TUNNEL_STATE_DIR: &str = "tunnel-state";
 
 /// 文件扩展名。
 pub const TUNNEL_STATE_EXT: &str = "state";
+
+/// 隧道行尾的联动 sshd 标记(F401)。
+const SSHD_TAG: &str = "sshd";
 
 /// 别的实例报出来的隧道状态。比 `mullion_ssh::tunnel::TunnelState` 粗:
 /// store 不认识 ssh crate,而对「另一个窗口」来说,重连第几次、还有几秒
@@ -76,6 +82,9 @@ impl RemoteTunnelState {
 pub struct OtherTunnel {
     pub tunnel: TunnelId,
     pub state: RemoteTunnelState,
+    /// F401:发布方报的「本轮联动本机 sshd」。别的实例判停 sshd 只信这一位,
+    /// 不查自己内存里的库(对方新建 / 新勾选的,本实例的库副本里未必有)。
+    pub links_host_sshd: bool,
     /// 对方进程号,供用户在任务管理器里对上号。
     pub pid: u32,
     /// 对方实例启动时刻(Unix 秒)。
@@ -94,7 +103,7 @@ pub fn tunnel_state_path(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// 解析结果:`(写入时刻, pid, 启动时刻, 各隧道)`。
-type Parsed = (i64, u32, i64, Vec<(TunnelId, RemoteTunnelState)>);
+type Parsed = (i64, u32, i64, Vec<(TunnelId, RemoteTunnelState, bool)>);
 
 /// `None` = 头两行有一行读不出来。一律当**没有这条记录**处置。
 /// 单个隧道行读不出来只跳过那一行 —— 别的行是好的。
@@ -109,7 +118,8 @@ pub fn parse(text: &str) -> Option<Parsed> {
             let mut it = l.split_whitespace();
             let id = it.next()?.parse::<u64>().ok()?;
             let st = RemoteTunnelState::from_tag(it.next()?)?;
-            Some((TunnelId(id), st))
+            let links_host_sshd = it.next() == Some(SSHD_TAG);
+            Some((TunnelId(id), st, links_host_sshd))
         })
         .collect();
     Some((at, pid, started, items))
@@ -123,12 +133,15 @@ pub fn publish(
     now_secs: i64,
     pid: u32,
     started_at: i64,
-    items: &[(TunnelId, RemoteTunnelState)],
+    items: &[(TunnelId, RemoteTunnelState, bool)],
 ) -> Result<(), StoreError> {
     std::fs::create_dir_all(tunnel_state_dir(dir))?;
     let mut text = format!("{now_secs}\n{pid} {started_at}");
-    for (t, s) in items {
+    for (t, s, sshd) in items {
         text.push_str(&format!("\n{} {}", t.0, s.tag()));
+        if *sshd {
+            text.push_str(&format!(" {SSHD_TAG}"));
+        }
     }
     std::fs::write(tunnel_state_path(dir, id), text.as_bytes())?;
     Ok(())
@@ -168,10 +181,11 @@ pub fn read_others(dir: &Path, self_id: &str, now_secs: i64) -> Vec<OtherTunnel>
         if !crate::history::is_alive(now_secs, at) {
             continue;
         }
-        for (tunnel, state) in items {
+        for (tunnel, state, links_host_sshd) in items {
             out.push(OtherTunnel {
                 tunnel,
                 state,
+                links_host_sshd,
                 pid,
                 started_at,
                 instance: stem.to_string(),
@@ -222,8 +236,8 @@ mod tests {
             4242,
             900,
             &[
-                (TunnelId(3), RemoteTunnelState::Running),
-                (TunnelId(5), RemoteTunnelState::Reconnecting),
+                (TunnelId(3), RemoteTunnelState::Running, true),
+                (TunnelId(5), RemoteTunnelState::Reconnecting, false),
             ],
         )
         .unwrap();
@@ -232,13 +246,31 @@ mod tests {
         assert_eq!(got[0].pid, 4242);
         assert_eq!(got[0].started_at, 900);
         assert_eq!(got[0].instance, "a");
-        let mut by_id: Vec<_> = got.iter().map(|o| (o.tunnel, o.state)).collect();
-        by_id.sort_by_key(|(t, _)| *t);
+        let mut by_id: Vec<_> = got
+            .iter()
+            .map(|o| (o.tunnel, o.state, o.links_host_sshd))
+            .collect();
+        by_id.sort_by_key(|(t, ..)| *t);
         assert_eq!(
             by_id,
             vec![
-                (TunnelId(3), RemoteTunnelState::Running),
-                (TunnelId(5), RemoteTunnelState::Reconnecting)
+                (TunnelId(3), RemoteTunnelState::Running, true),
+                (TunnelId(5), RemoteTunnelState::Reconnecting, false)
+            ]
+        );
+    }
+
+    /// F401:新旧版本互读。旧版写的行(两个词)读成不联动;新版行尾的 `sshd`
+    /// 旧版只取前两个词、不会把整行读坏(这里用同一个 `parse` 的前两词口径验证)。
+    #[test]
+    fn the_sshd_bit_is_optional_and_old_lines_read_as_not_linked() {
+        let (.., items) = parse("1000\n1 1\n3 running\n4 running sshd\n5 failed bogus").unwrap();
+        assert_eq!(
+            items,
+            vec![
+                (TunnelId(3), RemoteTunnelState::Running, false),
+                (TunnelId(4), RemoteTunnelState::Running, true),
+                (TunnelId(5), RemoteTunnelState::Failed, false),
             ]
         );
     }
@@ -254,7 +286,7 @@ mod tests {
             1000,
             1,
             1,
-            &[(TunnelId(1), RemoteTunnelState::Running)],
+            &[(TunnelId(1), RemoteTunnelState::Running, false)],
         )
         .unwrap();
         assert!(read_others(d.path(), "a", 1000).is_empty());
@@ -270,7 +302,7 @@ mod tests {
             1000,
             1,
             1,
-            &[(TunnelId(1), RemoteTunnelState::Running)],
+            &[(TunnelId(1), RemoteTunnelState::Running, false)],
         )
         .unwrap();
         let grace = crate::history::ALIVE_GRACE_SECS;
@@ -288,7 +320,7 @@ mod tests {
             1000,
             1,
             1,
-            &[(TunnelId(1), RemoteTunnelState::Running)],
+            &[(TunnelId(1), RemoteTunnelState::Running, false)],
         )
         .unwrap();
         remove_own(d.path(), "a");

@@ -2632,9 +2632,17 @@ pub struct App {
     /// F401:联动 sshd 隧道的收尾任务。退出时 `wrap_up_before_exit` 要等它们,
     /// 因为那时它们发的 `HostSshdRelease` 已经没人收了。
     retiring: Vec<(crate::host_sshd::Token, tokio::task::JoinHandle<()>)>,
+    /// F401 复核 R-2:停 sshd 失败只报一次的闩。
+    host_sshd_stop_failure: crate::host_sshd::StopFailure,
     /// F338:上一次发布出去的本实例隧道表。「没变就不重写」的比较基准;
     /// `None` = 还没发布过。
-    tunnel_published: Option<Vec<(mullion_store::TunnelId, mullion_store::RemoteTunnelState)>>,
+    tunnel_published: Option<
+        Vec<(
+            mullion_store::TunnelId,
+            mullion_store::RemoteTunnelState,
+            bool,
+        )>,
+    >,
     /// F338:上一次读别的实例隧道状态的时刻。
     tunnel_others_read_at: Instant,
     /// F368:库打开后自动拉起的队列。`None` = 没打开过库 / CLI 直连 /
@@ -3530,6 +3538,7 @@ impl App {
             tunnel_others: Vec::new(),
             host_sshd_ledger: Default::default(),
             retiring: Vec::new(),
+            host_sshd_stop_failure: Default::default(),
             tunnel_published: None,
             tunnel_others_read_at: Instant::now(),
             tunnel_autostart: None,
@@ -3670,15 +3679,7 @@ impl App {
         if let Some(store) = self.store.as_ref() {
             self.tunnel_autostart = Some(crate::tunnels::Autostart::new(store.tunnels()));
         }
-        // F401:补停上次崩溃留下的 sshd。**先读别的实例**再判:`tunnel_others`
-        // 此刻还是空的,直接判会把别的实例正在用的 sshd 停掉。
-        if let Some(dir) = crate::shell::store::config_dir() {
-            self.tunnel_others = mullion_store::read_other_tunnels(
-                &dir,
-                &self.instance_id,
-                mullion_store::now_secs(),
-            );
-        }
+        // F401:补停上次崩溃留下的 sshd。别的实例的状态由判定自己现读。
         self.evaluate_host_sshd();
         // F288 D1:**启动不再自动弹任何窗**。原来这里是个 `if/else` ——
         // 有历史就弹恢复列表、没有就弹会话管理器。F288 把那两样都摊成了
@@ -4531,6 +4532,8 @@ impl App {
     /// 两句的**顺序不能换**:心跳一撤,别的实例这一刻起就有权把这个槽位当成
     /// 「没人用」并裁掉它(D5),而我们要写的那份布局还在内存里。
     fn wrap_up_before_exit(&mut self) {
+        // 落盘放最前:下面 F401 那段可能先把窗口藏起来再阻塞等待。
+        self.save_layout_if_changed();
         // F401:先把隧道全停掉、等联动 sshd 的那些收尾完(本机侧 socket 已断),
         // 再判停 sshd —— 反过来停了 sshd 会话照样在跑(实测 E2)。普通隧道
         // 走漏斗也就是丢弃句柄,和原来随进程死一样。
@@ -4554,6 +4557,13 @@ impl App {
         }
         self.publish_tunnel_state(false);
         let retiring = std::mem::take(&mut self.retiring);
+        if !retiring.is_empty() {
+            // 复核 R-6:要阻塞等收尾(半死链路上最长 8 秒)就先把窗口藏起来,
+            // 免得用户看见一个「未响应」的窗口。
+            if let Some(a) = self.active.as_ref() {
+                a.window.set_visible(false);
+            }
+        }
         let settled = self._runtime.block_on(settle_retiring(
             retiring,
             RETIRE_LIMIT + Duration::from_secs(1),
@@ -4562,7 +4572,6 @@ impl App {
             self.host_sshd_ledger.release(token);
         }
         self.evaluate_host_sshd();
-        self.save_layout_if_changed();
         self.release_alive();
     }
 
@@ -4609,7 +4618,9 @@ impl App {
     /// (状态上报 2 秒一次,每次都写盘是白烧);`force = true` 是心跳续命,
     /// 否则「开着不动、隧道一直在跑」的窗口会在 45 秒后被别人判成死的。
     fn publish_tunnel_state(&mut self, force: bool) {
-        let items = crate::tunnels::publishable(&self.tunnels.snapshot());
+        let items = crate::tunnels::publishable(&self.tunnels.snapshot(), |id| {
+            self.tunnels.links_host_sshd(id)
+        });
         if !force && self.tunnel_published.as_ref() == Some(&items) {
             return;
         }
@@ -13771,44 +13782,65 @@ impl App {
     /// (平时 15 秒一次,所以崩溃实例留下的 sshd 最晚在一个周期内被补停)、退出前。
     /// 没认领过就只看一眼标记文件,零 SCM 查询;认领过也只查一次。不在每帧调用(T3)。
     fn evaluate_host_sshd(&mut self) {
+        // 复核 F-1:库没打开(解锁框还开着 / 打开失败)时本实例的事实不全,一律不动。
+        if self.store.is_none() {
+            return;
+        }
         let Some(dir) = crate::shell::store::config_dir() else {
             return;
         };
         let claimed = crate::host_sshd::is_claimed(&dir);
         if !claimed {
+            self.host_sshd_stop_failure.clear();
             return; // 没认领过:不是我们的 sshd,连 SCM 都不用查
         }
-        let linked: std::collections::BTreeSet<_> = self
-            .store
-            .as_ref()
-            .map(|s| {
-                s.tunnels()
-                    .iter()
-                    .filter(|t| t.links_host_sshd())
-                    .map(|t| t.id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // 复核 R-8:按代价从低到高短路 —— 本实例账本(内存)→ 别的实例(读目录)→ SCM。
+        let own_live = self.host_sshd_ledger.live();
+        if own_live > 0 {
+            return;
+        }
+        // 复核 F-2:**现读**别的实例,不用 `self.tunnel_others` 那份缓存(最长 15 秒前):
+        // 别的实例刚启动的联动隧道,缓存里还没有,判停就停掉了它在用的 sshd。
+        // 只在「认领过且本实例没有存活联动」时才走到这里,频率不高于 F338 周期(T3)。
+        //
+        // 已知残余竞态(登记,不修):现读与 SCM 停止之间不是原子的 —— 别的实例恰在
+        // 这几毫秒里认领并启动联动隧道、状态文件还没写出,仍会被停;它的回连会经
+        // F393 报在隧道行上,重启那条隧道即可恢复。
+        let others =
+            mullion_store::read_other_tunnels(&dir, &self.instance_id, mullion_store::now_secs());
+        let others_live = crate::host_sshd::others_live(&others);
+        if others_live > 0 {
+            return;
+        }
         let facts = crate::host_sshd::Facts {
             claimed,
-            sshd_running: crate::host_sshd::is_running(),
-            own_live: self.host_sshd_ledger.live(),
-            others_live: crate::host_sshd::others_live(&self.tunnel_others, &linked),
+            sshd: crate::host_sshd::state(),
+            own_live,
+            others_live,
         };
         match crate::host_sshd::verdict(facts) {
             crate::host_sshd::Verdict::Keep => {}
-            crate::host_sshd::Verdict::Unclaim => crate::host_sshd::unclaim(&dir),
+            crate::host_sshd::Verdict::Unclaim => {
+                crate::host_sshd::unclaim(&dir);
+                self.host_sshd_stop_failure.clear();
+            }
             crate::host_sshd::Verdict::StopAndUnclaim => match crate::host_sshd::stop() {
                 Ok(()) => {
                     crate::host_sshd::unclaim(&dir);
+                    self.host_sshd_stop_failure.clear();
                     log::info!(target: "mullion", "F401:联动隧道都已停止,已停掉本机 sshd");
                     self.ui
                         .set_toast(crate::ui::toast::Kind::Ok, "已停掉本机 sshd");
                 }
                 Err(e) => {
-                    // 不删标记:下一个周期再试
-                    log::warn!(target: "mullion", "F401:{e}");
-                    self.ui.set_error(e);
+                    // 不删标记:下一个周期再试。复核 R-2:只在首次失败时报,
+                    // 否则每轮重试都弹一次错。
+                    if self.host_sshd_stop_failure.record() {
+                        log::warn!(target: "mullion", "F401:{e}");
+                        self.ui.set_error(e);
+                    } else {
+                        log::debug!(target: "mullion", "F401:{e}");
+                    }
                 }
             },
         }
@@ -27451,6 +27483,10 @@ mod tests {
         let stop = pos("self.stop_tunnel(id);");
         let take = pos("std::mem::take(&mut self.retiring)");
         let settle = pos("block_on(settle_retiring(");
+        assert!(
+            pos("a.window.set_visible(false);") < settle,
+            "阻塞等收尾前没藏窗口 —— 用户看到最长 8 秒「未响应」"
+        );
         let release = pos("self.host_sshd_ledger.release(token);");
         let judge = pos("self.evaluate_host_sshd();");
         let alive = pos("self.release_alive();");
@@ -27496,21 +27532,16 @@ mod tests {
         assert_eq!(settled, vec![done]);
     }
 
-    /// F401:判停 sshd 的另外两个时机。启动时**先读别的实例**再判(否则把别的
-    /// 实例正在用的 sshd 停掉);F338 周期读取**每轮都判**(判在 `if` 块外)。
+    /// F401:判停 sshd 的另外两个时机。启动时判;F338 周期读取**每轮都判**
+    /// (判在 `if` 块外 —— 崩溃实例的状态文件过期那一刻 `others` 不一定变)。
     ///
-    /// 自证会变红:启动处删掉 `read_other_tunnels` 那句;或把 tick 里的判定挪进 `if` 块。
+    /// 自证会变红:删掉启动处的判定;或把 tick 里的判定挪进 `if` 块。
     #[test]
-    fn sshd_is_judged_at_startup_after_reading_others_and_on_every_others_read() {
-        let open = body_of(prod_src(), "fn finish_store_open(");
-        let read = open
-            .find("self.tunnel_others =")
-            .expect("启动时没先读别的实例的隧道");
-        let judge = open
-            .find("self.evaluate_host_sshd();")
-            .expect("启动时没判停 sshd");
-        assert!(read < judge, "启动时先判后读 —— 会停掉别的实例在用的 sshd");
-
+    fn sshd_is_judged_at_startup_and_on_every_others_read() {
+        assert!(
+            body_of(prod_src(), "fn finish_store_open(").contains("self.evaluate_host_sshd();"),
+            "启动时没判停 sshd —— 上次崩溃留下的 sshd 要等 15 秒"
+        );
         let tick = body_of(prod_src(), "fn tick_tunnel_others(");
         let judge = tick
             .find("self.evaluate_host_sshd();")
@@ -27526,17 +27557,66 @@ mod tests {
         assert!(judge > changed);
     }
 
-    /// F401 / T3:没认领过的 sshd 不归我们管,判定只看一眼标记文件就返回,
-    /// 零 SCM 查询(15 秒一轮的 tick 上也一样)。
+    /// F401 复核 F-1/F-2/R-8:判定的次序就是安全性。
+    /// - 库没打开就不判(本实例事实不全);
+    /// - 没认领 → 返回,零 SCM;
+    /// - 本实例有存活联动 → 返回;
+    /// - 别的实例**现读**(不用 `self.tunnel_others` 那份最长 15 秒前的缓存),有存活联动 → 返回;
+    /// - 最后才查 SCM。
     ///
-    /// 自证会变红:把 `if !claimed { return; }` 挪到 `is_running()` 之后。
+    /// 自证会变红:删掉 `self.store.is_none()` 那句;把 `read_other_tunnels(` 换回
+    /// `&self.tunnel_others`;或把 `host_sshd::state()` 挪到短路之前。
     #[test]
-    fn an_unclaimed_sshd_is_judged_without_asking_the_scm() {
+    fn sshd_is_judged_on_fresh_facts_and_the_scm_is_asked_last() {
         let body = body_of(prod_src(), "fn evaluate_host_sshd(");
-        let claimed = body.find("is_claimed(").expect("没看认领标记");
-        let bail = body.find("if !claimed {").expect("没认领时没提前返回");
-        let scm = body.find("is_running()").expect("锚点变了");
-        assert!(claimed < bail && bail < scm, "没认领也去查 SCM 了");
+        let pos = |s: &str| body.find(s).unwrap_or_else(|| panic!("判定缺 {s}"));
+        let order = [
+            pos("if self.store.is_none() {"),
+            pos("is_claimed(&dir)"),
+            pos("if !claimed {"),
+            pos("if own_live > 0 {"),
+            pos("mullion_store::read_other_tunnels("),
+            pos("if others_live > 0 {"),
+            pos("crate::host_sshd::state()"),
+        ];
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "判定次序错了: {order:?}"
+        );
+        assert!(
+            !body.contains("self.tunnel_others"),
+            "判定用了缓存的别的实例状态 —— 别的实例刚起的联动隧道看不见,误停"
+        );
+    }
+
+    /// F401 复核 R-2:停 sshd 失败只在首次报错(闩见 `host_sshd::StopFailure`)。
+    ///
+    /// 自证会变红:去掉 `Err` 分支里 `record()` 的判断、直接 `set_error`。
+    #[test]
+    fn a_failing_sshd_stop_is_reported_once_not_every_round() {
+        let body = body_of(prod_src(), "fn evaluate_host_sshd(");
+        let err = &body[body.find("Err(e) => {").expect("没有停失败分支")..];
+        let gate = err
+            .find("if self.host_sshd_stop_failure.record() {")
+            .expect("停失败没过闩");
+        let shout = err.find("self.ui.set_error(e);").expect("停失败不报了?");
+        assert!(gate < shout);
+        assert!(
+            body.contains("self.host_sshd_stop_failure.clear();"),
+            "闩从不复位 —— 修好后再坏就不报了"
+        );
+    }
+
+    /// F401 复核 R-3:发布给别的实例的隧道表要带「联动 sshd」位,别的实例判停只信它。
+    ///
+    /// 自证会变红:`publishable` 的第二个参数换成 `|_| false`。
+    #[test]
+    fn the_published_tunnel_table_says_which_tunnels_link_sshd() {
+        let body = body_of(prod_src(), "fn publish_tunnel_state(");
+        assert!(
+            body.contains("self.tunnels.links_host_sshd(id)"),
+            "发布的隧道表不带联动位 —— 别的实例会误停我们在用的 sshd"
+        );
     }
 
     /// F401 复核 F-1:Failed 的 release 认的是**本轮**凭据。凭据在 `spawn_tunnel`

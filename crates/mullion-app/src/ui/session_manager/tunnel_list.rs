@@ -803,6 +803,7 @@ mod tests {
         let o = mullion_store::OtherTunnel {
             tunnel: TunnelId(1),
             state: mullion_store::RemoteTunnelState::Running,
+            links_host_sshd: false,
             pid: 1,
             started_at: 0,
             instance: String::new(),
@@ -878,6 +879,7 @@ mod tests {
         mullion_store::OtherTunnel {
             tunnel: TunnelId(id),
             state,
+            links_host_sshd: false,
             pid,
             started_at: 0,
             instance: format!("i{pid}"),

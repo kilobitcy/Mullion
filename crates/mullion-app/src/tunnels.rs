@@ -85,6 +85,11 @@ impl TunnelRuntime {
         })
     }
 
+    /// F401:这条隧道本轮是否联动本机 sshd(带凭据)。发布给别的实例用。
+    pub fn links_host_sshd(&self, id: TunnelId) -> bool {
+        self.live.get(&id).is_some_and(|l| l.token.is_some())
+    }
+
     /// 每帧交给 UI 的快照。
     pub fn snapshot(&self) -> Vec<(TunnelId, TunnelState)> {
         self.live
@@ -177,9 +182,13 @@ pub fn tunnels_to_stop_on_session_delete(
 
 /// F338:把本实例的运行表转成要对外发布的形状。`Stopped` 不发布 —— 它表示
 /// 已经不占端口。按 id 升序,保证「没变就不重写」的比较稳定。
+///
+/// F401:第三项是「本轮联动本机 sshd」,由 `links_host_sshd` 按 id 答
+/// (= 运行表里这条带凭据)。别的实例判停 sshd 只信这一位。
 pub fn publishable(
     snapshot: &[(TunnelId, TunnelState)],
-) -> Vec<(TunnelId, mullion_store::RemoteTunnelState)> {
+    links_host_sshd: impl Fn(TunnelId) -> bool,
+) -> Vec<(TunnelId, mullion_store::RemoteTunnelState, bool)> {
     use mullion_store::RemoteTunnelState as R;
     let mut out: Vec<_> = snapshot
         .iter()
@@ -191,10 +200,10 @@ pub fn publishable(
                 TunnelState::Failed(_) => R::Failed,
                 TunnelState::Stopped => return None,
             };
-            Some((*id, r))
+            Some((*id, r, links_host_sshd(*id)))
         })
         .collect();
-    out.sort_by_key(|(id, _)| *id);
+    out.sort_by_key(|(id, ..)| *id);
     out
 }
 
@@ -682,6 +691,7 @@ mod tests {
         let other = |id: u64, state| OtherTunnel {
             tunnel: TunnelId(id),
             state,
+            links_host_sshd: false,
             pid: 42,
             started_at: 0,
             instance: "x".into(),
@@ -730,12 +740,12 @@ mod tests {
             (TunnelId(3), TunnelState::Connecting),
         ];
         assert_eq!(
-            publishable(&snap),
+            publishable(&snap, |id| id == TunnelId(3)),
             vec![
-                (TunnelId(1), R::Failed),
-                (TunnelId(3), R::Connecting),
-                (TunnelId(4), R::Reconnecting),
-                (TunnelId(9), R::Running),
+                (TunnelId(1), R::Failed, false),
+                (TunnelId(3), R::Connecting, true),
+                (TunnelId(4), R::Reconnecting, false),
+                (TunnelId(9), R::Running, false),
             ]
         );
     }
@@ -869,6 +879,7 @@ mod tests {
         let other = |id: u64, state: R| OtherTunnel {
             tunnel: TunnelId(id),
             state,
+            links_host_sshd: false,
             pid: 1,
             started_at: 0,
             instance: String::new(),
@@ -1026,6 +1037,10 @@ mod tests {
         assert!(rt
             .insert(TunnelId(1), dummy_handle().await, Some(tok))
             .is_none());
+        assert!(
+            rt.links_host_sshd(TunnelId(1)),
+            "带凭据 = 联动,要发布给别的实例"
+        );
         let r = rt.stop(TunnelId(1)).expect("在表里就必须交回");
         assert_eq!(r.token, Some(tok));
         assert!(rt.stop(TunnelId(1)).is_none());

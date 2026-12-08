@@ -1966,6 +1966,7 @@ mod tunnel_ui_tests {
         let other = |state| OtherTunnel {
             tunnel: TunnelId(5),
             state,
+            links_host_sshd: false,
             pid: 1,
             started_at: 0,
             instance: "x".into(),

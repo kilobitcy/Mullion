@@ -47,7 +47,7 @@ impl Ledger {
 pub struct Facts {
     /// `host-sshd.claimed` 标记在不在(= sshd 是 Mullion 启动的)。
     pub claimed: bool,
-    pub sshd_running: bool,
+    pub sshd: SshdState,
     /// 本实例的 `Ledger::live()`。
     pub own_live: usize,
     /// F338 读到的**存活**实例里,联动隧道且状态不是 Failed 的条数。
@@ -64,28 +64,52 @@ pub enum Verdict {
     Unclaim,
 }
 
+/// SCM 报的 sshd 状态。只有 `Stopped` 是「确定没在跑」;启动中 / 停止中 /
+/// 查不到一律 `Unknown` —— 当成 Stopped 会删掉认领标记,而 sshd 随后起来就没人认领、
+/// 永远不停(复核 R-1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshdState {
+    Running,
+    Stopped,
+    Unknown,
+}
+
 pub fn verdict(f: Facts) -> Verdict {
     if !f.claimed || f.own_live + f.others_live > 0 {
         return Verdict::Keep;
     }
-    if f.sshd_running {
-        Verdict::StopAndUnclaim
-    } else {
-        Verdict::Unclaim
+    match f.sshd {
+        SshdState::Running => Verdict::StopAndUnclaim,
+        SshdState::Stopped => Verdict::Unclaim,
+        SshdState::Unknown => Verdict::Keep,
+    }
+}
+
+/// 停 sshd 失败只报一次(复核 R-2):判定 2/15 秒一轮,失败会一直重试,
+/// 每轮都弹错就把状态栏刷满。照 `tunnels::failure_announcement` 的跃迁口径:
+/// 首次失败报,停成功 / 标记消失时复位。
+#[derive(Debug, Default)]
+pub struct StopFailure {
+    failed: bool,
+}
+
+impl StopFailure {
+    /// 记一次失败。返回 true = 这是复位后的第一次,该报给用户。
+    pub fn record(&mut self) -> bool {
+        !std::mem::replace(&mut self.failed, true)
+    }
+    pub fn clear(&mut self) {
+        self.failed = false;
     }
 }
 
 /// F338 读到的别的实例的隧道里,有几条是联动 sshd 且不是 Failed。
-/// `linked` 是本机库里勾了联动的隧道 id 集合(几个实例共用同一个库)。
-pub fn others_live(
-    others: &[mullion_store::OtherTunnel],
-    linked: &std::collections::BTreeSet<TunnelId>,
-) -> usize {
+/// 「联动」看的是**发布方**自己报的位(复核 R-3),不查本实例内存里的库:
+/// 别的实例新建 / 新勾选的联动隧道,本实例的库副本里可能没有或还是未勾选。
+pub fn others_live(others: &[mullion_store::OtherTunnel]) -> usize {
     others
         .iter()
-        .filter(|o| {
-            linked.contains(&o.tunnel) && o.state != mullion_store::RemoteTunnelState::Failed
-        })
+        .filter(|o| o.links_host_sshd && o.state != mullion_store::RemoteTunnelState::Failed)
         .count()
 }
 
@@ -150,7 +174,9 @@ pub fn fault_text(code: u32) -> String {
 
 #[cfg(windows)]
 mod scm {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_ALREADY_RUNNING};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    };
     use windows_sys::Win32::System::Services::*;
 
     const NAME: &[u16] = &[b's' as u16, b's' as u16, b'h' as u16, b'd' as u16, 0];
@@ -183,12 +209,23 @@ mod scm {
         }
     }
 
-    pub fn is_running() -> bool {
-        let Ok((_m, s)) = open(SERVICE_QUERY_STATUS) else {
-            return false;
+    pub fn state() -> super::SshdState {
+        use super::SshdState;
+        let s = match open(SERVICE_QUERY_STATUS) {
+            Ok((_m, s)) => s,
+            // 服务根本不存在 = 确定没在跑;其余(无权限等)查不准。
+            Err(ERROR_SERVICE_DOES_NOT_EXIST) => return SshdState::Stopped,
+            Err(_) => return SshdState::Unknown,
         };
         let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-        unsafe { QueryServiceStatus(s.0, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING }
+        if unsafe { QueryServiceStatus(s.0, &mut st) } == 0 {
+            return SshdState::Unknown;
+        }
+        match st.dwCurrentState {
+            SERVICE_RUNNING => SshdState::Running,
+            SERVICE_STOPPED => SshdState::Stopped,
+            _ => SshdState::Unknown, // START_PENDING / STOP_PENDING 等
+        }
     }
 
     pub fn start() -> Result<super::Started, u32> {
@@ -240,14 +277,14 @@ pub fn stop() -> Result<(), String> {
     }
 }
 
-pub fn is_running() -> bool {
+pub fn state() -> SshdState {
     #[cfg(windows)]
     {
-        scm::is_running()
+        scm::state()
     }
     #[cfg(not(windows))]
     {
-        false
+        SshdState::Unknown
     }
 }
 
@@ -284,10 +321,37 @@ mod tests {
     fn f(claimed: bool, sshd_running: bool, own_live: usize, others_live: usize) -> Facts {
         Facts {
             claimed,
-            sshd_running,
+            sshd: if sshd_running {
+                SshdState::Running
+            } else {
+                SshdState::Stopped
+            },
             own_live,
             others_live,
         }
+    }
+
+    /// 复核 R-1:启动中 / 查不到不是「确定没在跑」。删了标记,sshd 随后起来
+    /// 就没人认领、永远不停。
+    #[test]
+    fn an_sshd_we_cannot_pin_down_keeps_its_claim() {
+        let unknown = Facts {
+            claimed: true,
+            sshd: SshdState::Unknown,
+            own_live: 0,
+            others_live: 0,
+        };
+        assert_eq!(verdict(unknown), Verdict::Keep);
+    }
+
+    /// 复核 R-2:停失败只在复位后的第一次报。
+    #[test]
+    fn a_stop_failure_is_announced_once_until_cleared() {
+        let mut s = StopFailure::default();
+        assert!(s.record());
+        assert!(!s.record(), "每轮重试都弹错会刷满状态栏");
+        s.clear();
+        assert!(s.record(), "成功 / 标记消失之后再失败要重新报");
     }
 
     #[test]
@@ -365,20 +429,21 @@ mod tests {
     #[test]
     fn only_linked_and_not_failed_tunnels_elsewhere_count() {
         use mullion_store::{OtherTunnel, RemoteTunnelState as S};
-        let o = |id, state| OtherTunnel {
+        let o = |id, state, links_host_sshd| OtherTunnel {
             tunnel: TunnelId(id),
             state,
+            links_host_sshd,
             pid: 1,
             started_at: 0,
             instance: "x".into(),
         };
-        let linked = [TunnelId(1), TunnelId(2)].into_iter().collect();
         let others = [
-            o(1, S::Running),
-            o(2, S::Failed),
-            o(3, S::Running),
-            o(1, S::Reconnecting),
+            o(1, S::Running, true),
+            o(2, S::Failed, true),
+            o(3, S::Running, false),
+            o(1, S::Reconnecting, true),
+            o(4, S::Connecting, true),
         ];
-        assert_eq!(others_live(&others, &linked), 2);
+        assert_eq!(others_live(&others), 3);
     }
 }
