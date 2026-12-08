@@ -2502,6 +2502,10 @@ struct OpenRun {
     node_pubkey: Option<String>,
     /// `win_link::node_tag(节点键)`。
     tag: String,
+    /// 节点展示名(pane 的 host label),成功卡片标题用。
+    label: String,
+    /// 上一次给用户看的阶段提示;只在文案变化时才重设 Busy toast(T3)。
+    last_progress: Option<&'static str>,
 }
 
 pub struct App {
@@ -13913,6 +13917,8 @@ impl App {
     fn win_link_stop(&mut self, node: &str) {
         self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));
         self.win_links.stopped(node);
+        // 卡片说「已开启」,链接没了就是谎话。
+        self.ui.win_link_card = None;
         if self.win_open.remove(node).is_some() {
             self.ui
                 .set_error("开启 Windows 连接已中止:这个节点已没有连着的窗格".to_string());
@@ -13946,7 +13952,7 @@ impl App {
     /// 不支持 —— 隐藏隧道要按 `session_id` 拨号。之后全程后台跑,结论经
     /// `UserEvent::WinOpen` 回流到 `drive_win_open`。
     fn start_win_open(&mut self, generation: u64, pane: PaneId) -> Result<(), String> {
-        let (node, session_id, conn) = {
+        let (node, session_id, conn, label) = {
             let host = self
                 .tabs
                 .by_generation(generation)
@@ -13955,7 +13961,7 @@ impl App {
                 .ok_or("找不到这个窗格的连接")?;
             let session_id = host.session_id.ok_or("请先把这个连接保存为会话")?;
             let node = host_node_key(host).ok_or("这个连接缺少拨号参数,无法确定节点")?;
-            (node, session_id, host.handle.clone())
+            (node, session_id, host.handle.clone(), host.label.clone())
         };
         let connected = connected_win_panes_of(&self.tabs, &node);
         self.win_links
@@ -13983,6 +13989,8 @@ impl App {
                 conn,
                 node_pubkey: None,
                 tag: crate::win_link::node_tag(&node),
+                label,
+                last_progress: None,
             },
         );
         self.ui
@@ -14028,6 +14036,15 @@ impl App {
         use crate::win_open::{Act, Ev};
         let mut act = act;
         loop {
+            // 阶段提示:只在文案变化时才设(同一步重试不重设)。
+            if let Some(text) = crate::win_open::progress_text(&act) {
+                if let Some(r) = self.win_open.get_mut(node) {
+                    if r.last_progress != Some(text) {
+                        r.last_progress = Some(text);
+                        self.ui.set_toast(crate::ui::toast::Kind::Busy, text);
+                    }
+                }
+            }
             let Some(r) = self.win_open.get(node) else {
                 return;
             };
@@ -14109,10 +14126,15 @@ impl App {
                     });
                 }
                 Act::Succeed { port } => {
-                    self.win_open.remove(node);
+                    let label = self.win_open.remove(node).map(|r| r.label);
                     self.win_links.set_open(node, port);
                     self.ui
                         .set_toast(crate::ui::toast::Kind::Ok, "Windows 连接已开启");
+                    // 卡片比 toast 久:附可复制的 CLAUDE.md 文字入口(非模态)。
+                    self.ui.win_link_card = Some(format!(
+                        "Windows 连接已开启:{}",
+                        label.as_deref().unwrap_or(node)
+                    ));
                     self.publish_tunnel_state(false);
                 }
                 Act::Abort { reason } => {
@@ -17052,6 +17074,12 @@ impl ApplicationHandler<UserEvent> for App {
                                 dialing_from(self.dials.iter());
                             // F304:探节点那几秒还没发票,一样算「连接中」。
                             dialing_projects.extend(self.probing_projects.iter().copied());
+                            // F402:状态栏 Windows 连接计数。`UiFrame` 是 `Copy`,同上落本地绑定;
+                            // `counts()` 只遍历小表。
+                            let win_link_cell = {
+                                let (open, opening) = self.win_links.counts();
+                                crate::win_link::status_cell_text(open, opening)
+                            };
                             let frame = crate::ui::UiFrame {
                                 sessions,
                                 groups,
@@ -17125,6 +17153,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     active_term_of(&self.tabs)
                                         .and_then(|t| t.automation_status.as_deref()),
                                 ),
+                                win_link_cell: win_link_cell.as_deref(),
                                 appearance: &self.appearance,
                                 // 协调者复核 #2:焦点在哪一侧此前完全没有视觉反馈,
                                 // F6/Tab 键盘可达性等于形同虚设。`effective_focus`
@@ -17608,6 +17637,12 @@ impl ApplicationHandler<UserEvent> for App {
                                 if let Some(e) = self.ui.last_error.clone() {
                                     self.clipboard.set(&e);
                                 }
+                            }
+                            // F402:成功卡片的复制钮(ui 层只举手)。
+                            if actions.win_link_card_copy {
+                                self.clipboard.set(crate::win_link::claude_md_snippet());
+                                self.ui.set_toast(crate::ui::toast::Kind::Ok, "已复制");
+                                mark_ui_dirty!(self.ui_dirty);
                             }
                             // F83 标题条开关:改的是行数,下一帧 compute_geoms
                             // 算出新 grid,再由 apply_geometry 发 window_change。
@@ -20540,6 +20575,7 @@ fn has_real_action(a: &crate::ui::UiActions) -> bool {
         || a.pick_project_pane.is_some()
         || a.refresh_node_pane.is_some()
         || a.win_menu_pane.is_some()
+        || a.win_link_card_copy
         || a.swap_panes.is_some()
         || a.history.is_some()
         || a.pack.is_some()
@@ -29132,6 +29168,72 @@ mod tests {
             assert!(b.contains("host_node_key("), "{sig} 没走 host_node_key");
             assert!(!b.contains("win_link::node_key("), "{sig} 另算了节点键");
         }
+    }
+
+    /// F402-C3 Task 5 守护:成功卡片的全部接线。
+    /// (a)`win_link_stop` 体内清卡片;(b)`Act::Succeed` 臂设卡片;(c)复制意图被消费并写剪贴板;
+    /// (d)`has_real_action` 登记(否则 egui discard 趟吃掉点击);(e)卡片非模态,不进 `Modal`。
+    ///
+    /// 自证会变红:删掉 `win_link_stop` 里的 `self.ui.win_link_card = None`;删掉 Succeed 臂里的
+    /// 赋值;删掉 `if actions.win_link_card_copy {` 段;删掉 `has_real_action` 里 `a.win_link_card_copy`;
+    /// 或给 `Modal` 加一个卡片变体。
+    #[test]
+    fn the_win_link_card_is_wired_end_to_end_and_stays_non_modal() {
+        let src = strip_comments(prod_src());
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        let stop = squash(body_of(&src, "fn win_link_stop("));
+        assert!(
+            stop.contains("self.ui.win_link_card=None;"),
+            "关闭漏斗没清卡片(卡片说「已开启」,链接没了就是谎话)"
+        );
+        let drive = body_of(&src, "fn drive_win_open(");
+        let succeed = squash(arm_of(drive, "Act::Succeed { port }"));
+        assert!(
+            succeed.contains("self.ui.win_link_card=Some("),
+            "Succeed 臂没设卡片"
+        );
+        assert!(
+            succeed.find("set_toast(").unwrap() < succeed.find("win_link_card=Some(").unwrap(),
+            "toast 应保留且先于卡片"
+        );
+        let all = squash(&src);
+        let at = all
+            .find("ifactions.win_link_card_copy{")
+            .expect("复制意图没人收");
+        let win = &all[at..(at + 200).min(all.len())];
+        assert!(
+            win.contains("self.clipboard.set(crate::win_link::claude_md_snippet())"),
+            "收下了但没写剪贴板:{win}"
+        );
+        assert!(
+            squash(body_of(&src, "fn has_real_action(")).contains("a.win_link_card_copy"),
+            "复制钮会在 egui 的 discard 趟被静默吃掉"
+        );
+        let modal_enum = squash(body_of(&src, "enum Modal {"));
+        assert!(
+            !modal_enum.to_lowercase().contains("card"),
+            "成功卡片必须非模态(T8):开启要等几十秒,模态会吞用户在终端里打的字"
+        );
+    }
+
+    /// F402-C3 Task 5:阶段提示只在文案变化时才设 toast(T3)。
+    ///
+    /// 自证会变红:删掉 `r.last_progress != Some(text)` 这个判断。
+    #[test]
+    fn the_progress_toast_is_only_set_when_the_text_changes() {
+        let src = strip_comments(prod_src());
+        let body: String = body_of(&src, "fn drive_win_open(")
+            .split_whitespace()
+            .collect();
+        let at = body
+            .find("progress_text(&act)")
+            .expect("drive_win_open 没接阶段提示");
+        let win = &body[at..(at + 400).min(body.len())];
+        assert!(win.contains("r.last_progress!=Some(text)"), "{win}");
+        assert!(
+            win.contains("set_toast(crate::ui::toast::Kind::Busy,text)"),
+            "{win}"
+        );
     }
 
     /// F402-C3:取不到 pane / 标签 / 连接时 `win_node_of` 是 `None`。

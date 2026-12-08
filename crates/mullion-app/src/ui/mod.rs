@@ -43,6 +43,7 @@ pub mod toolbar;
 pub mod transfer_panel;
 pub mod tunnel_popup;
 pub mod unlock;
+pub mod win_link_card;
 pub mod win_link_confirm;
 
 use std::sync::Arc;
@@ -312,11 +313,11 @@ pub struct UiState {
     /// F402:开启 Windows 连接的危险确认框。`Some((generation, pane, subject))` = 开着;
     /// `generation`+`pane` 是点菜单的那块(确认后 App 据此回到 `begin_win_open`,不按
     /// 「当前活动标签」重新猜),`subject` 是展示串。
-    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
     pub win_link_confirm: Option<(u64, mullion_core::layout::PaneId, String)>,
     /// F402:确认框的回答。`Some(true)` = 确认开启;`Some(false)` = 取消。
-    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
     pub win_link_confirm_reply: Option<bool>,
+    /// F402:开启成功后的底部小卡片标题。`Some` = 卡片开着。**非模态**,不进 `Modal`。
+    pub win_link_card: Option<String>,
 
     /// 「分屏 → 显示/隐藏 pane 标题条」被点了(F83)。app.rs 消费后复位,
     /// 翻转 `Workspace::title_bars` 并重算几何(会改行数 → 必发 window_change)。
@@ -714,6 +715,9 @@ pub struct UiFrame<'a> {
     /// F40~F44:自动化状态一句话。`None` = 这条连接没跑过自动化。
     /// 生命周期由 `App` 管:一直显示到下一次 `spawn_connect`(那时清空)。
     pub automation: Option<&'a str>,
+    /// F402:状态栏 Windows 连接计数格。`None` = 没有连接。`UiFrame` 是 `Copy`,
+    /// 装不下 `String`,由 App 在构造处落本地绑定再借出。
+    pub win_link_cell: Option<&'a str>,
     /// F61/F62:已解析的会话外观。**必须是缓存**——`inherit::resolve` 不得进
     /// 渲染热路径(陷阱 T3),见 `badge::AppearanceCache` 的文档注释。
     pub appearance: &'a badge::AppearanceCache,
@@ -789,6 +793,8 @@ pub struct UiActions {
     pub refresh_node_pane: Option<mullion_core::layout::PaneId>,
     /// F402:点了 pane 标题条右键菜单里的 Windows 连接项。只是**请求**。
     pub win_menu_pane: Option<(mullion_core::layout::PaneId, pane_title::WinMenuPick)>,
+    /// F402:成功卡片上点了「复制文字」。只是请求,剪贴板在 app.rs 写(同 `copy_last_error`)。
+    pub win_link_card_copy: bool,
     /// F324:把 `.0` 那块 pane 拖到 `.1` 那块上松手 —— 请求两块换位。
     pub swap_panes: Option<(mullion_core::layout::PaneId, mullion_core::layout::PaneId)>,
     /// F36:点了标签栏(切换 / 关闭 / `+`)。
@@ -1122,6 +1128,7 @@ pub fn build_ui(
         frame.selection_path,
         // F273:云端备份结论,住在 `UiState`(见 `cloud_status` 字段文档)。
         ui_state.cloud_status.as_ref(),
+        frame.win_link_cell,
         &mut actions.copy_last_error,
         &mut ui_state.status_error_dismissed,
         &mut tunnel_click,
@@ -1315,6 +1322,16 @@ pub fn build_ui(
     // F402:开启 Windows 连接的危险确认。同为模态,画在 F401 之后。
     if let Some((_, _, subject)) = ui_state.win_link_confirm.clone() {
         win_link_confirm::show(ctx, &subject, &mut ui_state.win_link_confirm_reply);
+    }
+    // F402:成功卡片(非模态)。dismiss 就地清;复制只举手。
+    if let Some(title) = ui_state.win_link_card.clone() {
+        let out = win_link_card::show(ctx, &title);
+        if out.copy {
+            actions.win_link_card_copy = true;
+        }
+        if out.dismiss {
+            ui_state.win_link_card = None;
+        }
     }
     // F53:内置编辑器。排在确认框之后 —— 确认框是模态,该盖在编辑器上面。
     actions.editor = editor_window::show(ctx, t, editor);
@@ -1765,6 +1782,7 @@ mod tests {
             secret_presence: session_manager::SecretPresence::default(),
             credential_presence: session_manager::SecretPresence::default(),
             automation: None,
+            win_link_cell: None,
             // 测试专用:`AppearanceCache` 没有 const 构造,借 `Box::leak` 换一个
             // `'static` 引用——只在测试进程里泄漏一次,不是生产路径。
             appearance: Box::leak(Box::new(badge::AppearanceCache::default())),
@@ -2358,6 +2376,30 @@ mod tests {
         assert!(
             !without.contains("自动化"),
             "没有自动化状态时不该凭空出现文案,实际文本: {without:?}"
+        );
+    }
+
+    /// F402:Windows 连接计数必须真的流到状态栏。
+    ///
+    /// 破坏性验证:把 `build_ui` 里传给 `status_bar` 的 `frame.win_link_cell`
+    /// 改成硬编码 `None`,第一条断言会红。
+    #[test]
+    fn build_ui_status_bar_shows_the_win_link_cell() {
+        let (with_cell, _) = rendered_text(UiFrame {
+            win_link_cell: Some("Windows 连接 3"),
+            ..base_frame()
+        });
+        assert!(
+            with_cell.contains("Windows 连接 3"),
+            "Windows 连接计数没画进状态栏,实际文本: {with_cell:?}"
+        );
+        let (without, _) = rendered_text(UiFrame {
+            win_link_cell: None,
+            ..base_frame()
+        });
+        assert!(
+            !without.contains("Windows 连接"),
+            "没有连接时不该凭空出现文案,实际文本: {without:?}"
         );
     }
 

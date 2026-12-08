@@ -70,6 +70,24 @@ pub fn is_user_cancel(reason: &str) -> bool {
     reason == CANCELLED
 }
 
+/// 这一步该给用户看的阶段提示(Busy toast)。`None` = 不更新(沿用上一条)。
+/// 开启要等几十秒到几分钟(首次含 UAC),没有它用户只看见一条三秒就消失的「正在开启」。
+pub fn progress_text(act: &Act) -> Option<&'static str> {
+    match act {
+        Act::EnsureWindows { .. } => Some("正在装配 Windows 端(首次可能要几分钟,等管理员授权窗口)"),
+        Act::OpenTunnel { .. } => Some("正在建立隧道…"),
+        Act::InstallNode { .. } => Some("正在配置节点…"),
+        Act::SelfCheck { .. } => Some("正在自检…"),
+        Act::Idle
+        | Act::GenNodeKey
+        | Act::ProbeWindows
+        | Act::CheckNode
+        | Act::PrepareHelpers
+        | Act::Succeed { .. }
+        | Act::Abort { .. } => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub mode: Result<EnsureMode, String>,
@@ -394,6 +412,44 @@ mod tests {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINwl3vTwwSXKnMYfTFdoP9rOWW/Xer9L0mbu51wKnu4D";
     const OTHER_PUB: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn progress_text_covers_every_act_variant() {
+        let t = |a: Act| progress_text(&a);
+        assert!(t(Act::EnsureWindows {
+            mode: EnsureMode::Full,
+            reauth: false
+        })
+        .unwrap()
+        .contains("管理员授权"));
+        assert_eq!(t(Act::OpenTunnel { port: 1 }), Some("正在建立隧道…"));
+        assert_eq!(
+            t(Act::InstallNode {
+                port: 1,
+                win_user: "u".into(),
+                host_pub: "k".into()
+            }),
+            Some("正在配置节点…")
+        );
+        assert_eq!(
+            t(Act::SelfCheck {
+                port: 1,
+                delay_ms: 0
+            }),
+            Some("正在自检…")
+        );
+        for a in [
+            Act::Idle,
+            Act::GenNodeKey,
+            Act::ProbeWindows,
+            Act::CheckNode,
+            Act::PrepareHelpers,
+            Act::Succeed { port: 1 },
+            Act::Abort { reason: "x".into() },
+        ] {
+            assert_eq!(progress_text(&a), None, "{a:?}");
+        }
+    }
 
     fn ctx() -> Ctx {
         Ctx {

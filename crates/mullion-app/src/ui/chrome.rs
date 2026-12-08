@@ -554,6 +554,8 @@ pub fn status_bar(
     selection_path: Option<&crate::files::reveal::StatusPath>,
     // F273:云端备份结论。`None` = 没配置,不占格(同 `tunnel` 那条的理由)。
     cloud: Option<&CloudCell>,
+    // F402:Windows 连接计数。`None` = 没有连接,不占格;不上严重度色(它是事实,不是告警)。
+    win_link: Option<&str>,
     // F281:分层理由见 `UiActions::copy_last_error`。
     copy_last_error: &mut bool,
     // F312:状态栏这条报错被用户点「×」收掉了。见 `UiState::status_error_dismissed`。
@@ -660,6 +662,12 @@ pub fn status_bar(
                     if let Some(c) = cloud {
                         let r = ui.colored_label(severity_color(t, c.severity), &c.text);
                         annotate::mark(ui.ctx(), "状态栏/云端备份", r.rect);
+                        ui.separator();
+                    }
+                    // F402:Windows 连接计数排在云端备份之后。
+                    if let Some(w) = win_link {
+                        let r = ui.colored_label(theme::c32(t.fg_muted), w);
+                        annotate::mark(ui.ctx(), "状态栏/Windows 连接", r.rect);
                         ui.separator();
                     }
                     ui.colored_label(theme::c32(t.fg_faint), right);
@@ -870,6 +878,7 @@ mod tests {
                 session_color,
                 None,
                 None,
+                None,
                 &mut false,
                 &mut false,
                 &mut None,
@@ -887,6 +896,7 @@ mod tests {
                 session_color,
                 None,
                 None,
+                None,
                 &mut false,
                 &mut false,
                 &mut None,
@@ -902,6 +912,7 @@ mod tests {
         tunnel: Option<&crate::tunnels::Indicator>,
         selection_path: Option<&crate::files::reveal::StatusPath>,
         cloud: Option<&CloudCell>,
+        win_link: Option<&str>,
     ) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut acc = Vec::new();
@@ -919,6 +930,7 @@ mod tests {
                     None,
                     selection_path,
                     cloud,
+                    win_link,
                     &mut false,
                     &mut false,
                     &mut None,
@@ -945,7 +957,7 @@ mod tests {
             text: "隧道 1/2 ↻".to_string(),
             severity: crate::tunnels::Severity::Warn,
         };
-        let texts = status_texts(Some("自动化已就绪"), Some(&ind), None, None);
+        let texts = status_texts(Some("自动化已就绪"), Some(&ind), None, None, None);
         let pos = |needle: &str| {
             texts
                 .iter()
@@ -979,6 +991,7 @@ mod tests {
                     None,
                     None,
                     Some(&ind),
+                    None,
                     None,
                     None,
                     None,
@@ -1025,7 +1038,7 @@ mod tests {
     /// 见 `tunnels::indicator_is_always_shown_once_something_is_configured`)。
     #[test]
     fn status_bar_has_no_tunnel_indicator_when_none_configured() {
-        let texts = status_texts(None, None, None, None);
+        let texts = status_texts(None, None, None, None, None);
         assert!(
             !texts.iter().any(|s| s.contains("隧道")),
             "一条隧道都没配置时不该占一格:{texts:?}"
@@ -1046,7 +1059,7 @@ mod tests {
             to: Some("node-b".to_string()),
             path: "/data/x.rs".to_string(),
         };
-        let texts = status_texts(None, None, Some(&sp), None);
+        let texts = status_texts(None, None, Some(&sp), None, None);
         let pos = |needle: &str| {
             texts
                 .iter()
@@ -1065,7 +1078,7 @@ mod tests {
     /// 就少一分被看见的机会。
     #[test]
     fn nothing_selected_means_no_path_cell_at_all() {
-        let texts = status_texts(None, None, None, None);
+        let texts = status_texts(None, None, None, None, None);
         assert_eq!(
             texts.iter().filter(|s| s.contains('·')).count(),
             1,
@@ -1082,12 +1095,12 @@ mod tests {
     /// 「跟着多画了别的」(差 ≥2)三种分开。
     #[test]
     fn the_cloud_cell_is_absent_when_cloud_backup_is_off() {
-        let off = status_texts(None, None, None, None);
+        let off = status_texts(None, None, None, None, None);
         let cell = CloudCell {
             text: "云 已备份 #1".into(),
             severity: crate::tunnels::Severity::Calm,
         };
-        let on = status_texts(None, None, None, Some(&cell));
+        let on = status_texts(None, None, None, Some(&cell), None);
         assert!(
             !off.iter().any(|t| t.contains("云")),
             "关着的时候还占了一格:{off:?}"
@@ -1109,7 +1122,7 @@ mod tests {
             text: "云 备份失败".into(),
             severity: crate::tunnels::Severity::Danger,
         };
-        let texts = status_texts(None, None, None, Some(&cell));
+        let texts = status_texts(None, None, None, Some(&cell), None);
         assert!(
             texts.iter().any(|t| t.contains("备份失败")),
             "备份失败没出现在状态栏:{texts:?}"
@@ -1184,6 +1197,18 @@ mod tests {
         );
     }
 
+    /// F402:Windows 连接格有值才画,没值不占格;不走 `severity_color`。
+    ///
+    /// 自证会变红:把 `if let Some(w) = win_link` 改成无条件画,或删掉那段绘制。
+    #[test]
+    fn the_win_link_cell_is_drawn_only_when_there_is_one() {
+        let off = status_texts(None, None, None, None, None);
+        assert!(!off.iter().any(|t| t.contains("Windows 连接")), "{off:?}");
+        let on = status_texts(None, None, None, None, Some("Windows 连接 2"));
+        assert!(on.iter().any(|t| t == "Windows 连接 2"), "{on:?}");
+        assert_eq!(on.len(), off.len() + 1, "多出的应恰好是这一格:{on:?}");
+    }
+
     /// F281:错误格必须带复制按钮,且按钮只写 intent(出参),不在 ui 层摸
     /// 剪贴板 —— Ctrl+C 进不了 egui(T8),这颗按钮是用户唯一的带走通道。
     ///
@@ -1238,6 +1263,7 @@ mod tests {
                 1,
                 true,
                 Some("写入 sessions.toml 失败"),
+                None,
                 None,
                 None,
                 None,
@@ -1406,6 +1432,7 @@ mod tests {
                     &crate::theme::MULLION_DARK,
                     1,
                     true,
+                    None,
                     None,
                     None,
                     None,

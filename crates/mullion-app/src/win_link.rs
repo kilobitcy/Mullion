@@ -184,7 +184,6 @@ impl WinLinks {
     }
 
     /// (已开启数, 开启中数),给状态栏用。
-    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
     pub fn counts(&self) -> (usize, usize) {
         let open = self
             .links
@@ -483,7 +482,6 @@ pub fn menu_state(
 }
 
 /// 状态栏格子文字;没有连接时不显示。
-#[cfg_attr(not(test), allow(dead_code))] // C3 接入
 pub fn status_cell_text(open: usize, opening: usize) -> Option<String> {
     match (open, opening) {
         (0, 0) => None,
@@ -494,7 +492,6 @@ pub fn status_cell_text(open: usize, opening: usize) -> Option<String> {
 }
 
 /// 开启成功后给用户复制的 CLAUDE.md 文字(不自动写)。通用文案,不含端口/用户名。
-#[cfg_attr(not(test), allow(dead_code))] // C3 接入
 pub fn claude_md_snippet() -> &'static str {
     "## Windows 执行权(win)\n\
      本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。连接由 Mullion 在用户开启后临时建立,\
