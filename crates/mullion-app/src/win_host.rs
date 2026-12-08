@@ -99,6 +99,13 @@ pub fn sys_tool_path(system32: &str, tool: SysTool) -> String {
     format!(r"{}\{rel}", system32.trim_end_matches(['\\', '/']))
 }
 
+/// 现编 DLL 的错误输出取末 300 字(去首尾空白),给用户看。
+pub fn compile_err_tail(text: &str) -> String {
+    let t = text.trim();
+    let skip = t.chars().count().saturating_sub(300);
+    t.chars().skip(skip).collect()
+}
+
 /// `sshd_config` 里是否有 Mullion 装配标记。
 pub fn sshd_config_has_marker(text: &str) -> bool {
     text.contains("# mullion-win BEGIN")
@@ -364,12 +371,22 @@ mod imp {
         if helpers_up_to_date(stored.as_deref().map(str::trim), &current, dll.exists()) {
             return Ok(());
         }
+        // stderr 落临时文件而不是管道:管道没人读,输出一多 powershell 就卡在写上,
+        // 只能等 60s 超时且拿不到真错;文件不会写满,超时/失败都能读到末尾。
+        let err_path = dir.join("compile.err");
+        let err_file =
+            std::fs::File::create(&err_path).map_err(|e| format!("创建编译日志失败:{e}"))?;
+        let read_err = || {
+            compile_err_tail(&String::from_utf8_lossy(
+                &std::fs::read(&err_path).unwrap_or_default(),
+            ))
+        };
         let mut child = Command::new(sys_tool(SysTool::PowerShell)?)
             .args(compile_ps_args(&cs, &dll))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(err_file))
             .spawn()
             .map_err(|e| format!("无法启动 powershell:{e}"))?;
         let start = Instant::now();
@@ -379,20 +396,14 @@ mod imp {
                 Ok(None) if start.elapsed() > Duration::from_secs(60) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("编译辅助件超时(60s)".into());
+                    return Err(format!("编译辅助件超时(60s):{}", read_err()));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                 Err(e) => return Err(format!("等待编译进程失败:{e}")),
             }
         };
         if !status.success() {
-            let mut err = String::new();
-            if let Some(mut e) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut e, &mut err);
-            }
-            let chars: Vec<char> = err.trim().chars().collect();
-            let tail: String = chars[chars.len().saturating_sub(300)..].iter().collect();
-            return Err(format!("编译辅助件失败:{tail}"));
+            return Err(format!("编译辅助件失败:{}", read_err()));
         }
         std::fs::write(&hash_file, current).map_err(|e| format!("写 helper.hash 失败:{e}"))?;
         Ok(())
@@ -532,6 +543,16 @@ mod tests {
             }),
             Ok(Skip)
         );
+    }
+
+    #[test]
+    fn compile_error_tail_keeps_the_last_300_chars() {
+        assert_eq!(compile_err_tail("  \r\n"), "");
+        assert_eq!(compile_err_tail("  oops\r\n"), "oops");
+        let long: String = "头".repeat(10) + &"x".repeat(300);
+        assert_eq!(compile_err_tail(&long), "x".repeat(300));
+        let cjk = "错".repeat(301);
+        assert_eq!(compile_err_tail(&cjk).chars().count(), 300);
     }
 
     #[test]
