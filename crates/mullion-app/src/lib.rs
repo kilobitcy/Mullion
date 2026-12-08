@@ -51,6 +51,7 @@ pub mod theme;
 pub mod tunnels;
 pub mod ui;
 pub mod wev;
+pub mod win_assets;
 pub mod win_link;
 pub mod win_node;
 
