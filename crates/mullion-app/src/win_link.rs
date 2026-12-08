@@ -258,6 +258,197 @@ impl WinLinks {
     }
 }
 
+/// 端口顺延候选:2222 起共 20 个(2222..=2241)。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn port_candidates() -> impl Iterator<Item = u16> {
+    2222..2242
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupParamError {
+    BadSid,
+    BadWinUser,
+    BadNodeTag,
+    BadPubkey(PubKeyError),
+    /// 编码后超出 CreateProcess 命令行上限(32767 字符,留余量)。
+    TooLong,
+}
+
+/// 校验 Windows SID:整串 `^S-1-\d+(-\d+)+$`,不含任何空白/引号。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn validate_sid(s: &str) -> Result<&str, SetupParamError> {
+    let Some(rest) = s.strip_prefix("S-1-") else {
+        return Err(SetupParamError::BadSid);
+    };
+    let groups: Vec<&str> = rest.split('-').collect();
+    let ok = groups.len() >= 2
+        && groups
+            .iter()
+            .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
+    if ok {
+        Ok(s)
+    } else {
+        Err(SetupParamError::BadSid)
+    }
+}
+
+/// 校验 Windows 用户名:1..=64 个 `[A-Za-z0-9._ -]`,首尾不得为空格。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn validate_win_user(s: &str) -> Result<&str, SetupParamError> {
+    let ok = (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b' ' | b'-'))
+        && !s.starts_with(' ')
+        && !s.ends_with(' ');
+    if ok {
+        Ok(s)
+    } else {
+        Err(SetupParamError::BadWinUser)
+    }
+}
+
+fn validate_node_tag(s: &str) -> Result<&str, SetupParamError> {
+    if s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(s)
+    } else {
+        Err(SetupParamError::BadNodeTag)
+    }
+}
+
+/// 解析 `ssh_host_ed25519_key.pub` 的内容:取首行,走 `validate_pubkey`,返回规整串。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn parse_host_pub(text: &str) -> Result<String, PubKeyError> {
+    validate_pubkey(text.lines().next().unwrap_or(""))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupParams {
+    pub pubkey: String,
+    pub node_tag: String,
+    pub grant_sid: String,
+    pub authorize_only: bool,
+}
+
+/// 把参数以 `$PubKey='..'; $NodeTag='..'; ...` 的形式前置到脚本正文,得到要编码的完整脚本。
+/// 值先过各自的校验(都不含单引号),所以单引号字面量里无需转义。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn elevated_script(p: &SetupParams, body: &str) -> Result<String, SetupParamError> {
+    let pubkey = validate_pubkey(&p.pubkey).map_err(SetupParamError::BadPubkey)?;
+    let tag = validate_node_tag(&p.node_tag)?;
+    let sid = validate_sid(&p.grant_sid)?;
+    Ok(format!(
+        "$PubKey='{pubkey}'; $NodeTag='{tag}'; $GrantSid='{sid}'; $AuthorizeOnly=${}\n{body}",
+        p.authorize_only
+    ))
+}
+
+/// UTF-16LE → base64(`powershell -EncodedCommand` 的格式)。
+/// 结果 > 30_000 字符 → Err,免得 Windows 静默截断命令行。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn encoded_command(script: &str) -> Result<String, SetupParamError> {
+    use base64::Engine as _;
+    let raw: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let enc = base64::engine::general_purpose::STANDARD.encode(raw);
+    if enc.len() > 30_000 {
+        return Err(SetupParamError::TooLong);
+    }
+    Ok(enc)
+}
+
+/// 节点配置文件(`~/.ssh/mullion-win.config`)头注释前缀;Task 4 的生成器与解析共用。
+pub const HOST_PUB_FP_HEADER: &str = "# mullion-win host-pub-fp: ";
+/// 指纹 = 主机公钥 base64 体的后 N 个字符。
+pub const HOST_PUB_FP_LEN: usize = 16;
+
+/// 主机公钥(`ssh-ed25519 <base64>`)的指纹:base64 体的后 16 个字符。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn host_pub_fp(host_pub: &str) -> String {
+    let body = host_pub.split_whitespace().nth(1).unwrap_or("");
+    let skip = body.len().saturating_sub(HOST_PUB_FP_LEN);
+    body[skip..].to_string()
+}
+
+/// 节点上现有配置记录的那台 Windows。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingCfg {
+    pub port: u16,
+    pub host_pub_fp: String,
+}
+
+/// 从 `mullion-win.config` 文本解析指纹头注释与 `Port` 行;缺任一项返回 None。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn parse_existing_cfg(text: &str) -> Option<ExistingCfg> {
+    let mut fp = None;
+    let mut port = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(v) = line.strip_prefix(HOST_PUB_FP_HEADER) {
+            let v = v.trim();
+            if v.len() == HOST_PUB_FP_LEN
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+            {
+                fp = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("Port ") {
+            port = v.trim().parse::<u16>().ok();
+        }
+    }
+    Some(ExistingCfg {
+        port: port?,
+        host_pub_fp: fp?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// 无冲突,可直接继续。
+    None,
+    /// 配置记录的是另一台 Windows,且其端口此刻有人在听:拒绝覆盖。
+    OtherWindowsLive,
+    /// 本机另一个 Mullion 实例已开着它。
+    OtherInstanceOpen,
+    /// 配置记录的是另一台 Windows,但已无人在听:陈旧,调用方覆盖。
+    Stale,
+}
+
+/// 对照节点上现有配置与本次要连的这台 Windows(`our_host_pub` 为 `ssh-ed25519 <base64>`)。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn conflict_verdict(
+    existing: Option<&ExistingCfg>,
+    our_host_pub: &str,
+    port_listening_on_node: bool,
+    other_instance_open: bool,
+) -> Conflict {
+    if other_instance_open {
+        return Conflict::OtherInstanceOpen;
+    }
+    match existing {
+        Some(e) if e.host_pub_fp != host_pub_fp(our_host_pub) => {
+            if port_listening_on_node {
+                Conflict::OtherWindowsLive
+            } else {
+                Conflict::Stale
+            }
+        }
+        _ => Conflict::None,
+    }
+}
+
+/// 开启成功后给用户复制的 CLAUDE.md 文字(不自动写)。通用文案,不含端口/用户名。
+#[cfg_attr(not(test), allow(dead_code))] // C2 接入
+pub fn claude_md_snippet() -> &'static str {
+    "## Windows 执行权(win)\n\
+     本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。连接由 Mullion 在用户开启后临时建立,\
+     断线或用户关闭后即失效,不会自动恢复;失败时请告知用户重新开启,不要自行重试开启。\n\
+     - `win run <powershell 命令>`:在 Windows 上执行命令\n\
+     - `win shot`:截取屏幕\n\
+     - `win windows`:列出窗口\n\
+     - `win launch <程序>`:启动程序\n\
+     - `win close <窗口>`:关闭窗口\n\
+     - `win get <远端路径> <本地路径>`:从 Windows 取文件\n\
+     - `win put <本地路径> <远端路径>`:向 Windows 放文件\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +673,233 @@ mod tests {
         l.pane_left("a@h:22", 1);
         l.stopped("b@h:22");
         assert_eq!(l.members(), vec![("a@h:22".to_string(), 2)]);
+    }
+
+    const HOST_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINwl3vTwwSXKnMYfTFdoP9rOWW/Xer9L0mbu51wKnu4D";
+
+    fn sample() -> SetupParams {
+        SetupParams {
+            pubkey: HOST_PUB.into(),
+            node_tag: "0123abcd".into(),
+            grant_sid: "S-1-5-21-1-2-3-1001".into(),
+            authorize_only: false,
+        }
+    }
+
+    fn b64_decode(s: &str) -> Vec<u8> {
+        let v = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("非 base64 字符"),
+        };
+        let mut out = Vec::new();
+        let (mut acc, mut bits) = (0u32, 0);
+        for c in s.bytes().filter(|&c| c != b'=') {
+            acc = (acc << 6) | u32::from(v(c));
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1 << bits) - 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ports_start_at_2222_and_stop_after_20() {
+        let v: Vec<u16> = port_candidates().collect();
+        assert_eq!(v.first(), Some(&2222));
+        assert_eq!(v.len(), 20);
+        assert_eq!(v.last(), Some(&2241));
+    }
+
+    #[test]
+    fn sid_and_username_validators_reject_injection() {
+        assert!(validate_sid("S-1-5-21-1004336348-1177238915-682003330-1001").is_ok());
+        for bad in [
+            "",
+            "S-1-5",
+            "S-1-5-21-1 -Foo",
+            "S-1-5-21-1;calc",
+            "x S-1-5-21-1",
+            "S-1-5-21-1\n",
+            "S-1-5-",
+            "S-1--5",
+            "S-1-5-21-1'",
+        ] {
+            assert!(validate_sid(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_win_user("chenyu").is_ok());
+        assert!(validate_win_user("John Doe").is_ok());
+        assert!(validate_win_user("a.b_c-d").is_ok());
+        let long = "x".repeat(65);
+        for bad in [
+            "", "a\"b", "a'b", "a$b", "a\nb", "a`b", " a", "a ", "a\tb", "中文", &long,
+        ] {
+            assert!(validate_win_user(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn host_pub_line_is_parsed_and_normalized() {
+        assert_eq!(
+            parse_host_pub(&format!("{HOST_PUB} root@HOST\r\n")).unwrap(),
+            HOST_PUB
+        );
+        assert!(parse_host_pub("ssh-rsa AAAA").is_err());
+        assert!(parse_host_pub("").is_err());
+    }
+
+    #[test]
+    fn encoded_command_is_utf16le_base64_and_fits_the_command_line() {
+        let enc = encoded_command("Write-Output 'é'").unwrap();
+        let raw = b64_decode(&enc);
+        let u16s: Vec<u16> = raw
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&u16s).unwrap(), "Write-Output 'é'");
+        // 超过命令行上限必须拒绝,而不是让 Windows 静默截断
+        assert_eq!(
+            encoded_command(&"x".repeat(20_000)),
+            Err(SetupParamError::TooLong)
+        );
+    }
+
+    #[test]
+    fn elevated_script_prepends_only_validated_values() {
+        let s = elevated_script(
+            &SetupParams {
+                authorize_only: true,
+                ..sample()
+            },
+            "# body",
+        )
+        .unwrap();
+        assert!(s.starts_with(&format!(
+            "$PubKey='{HOST_PUB}'; $NodeTag='0123abcd'; $GrantSid='S-1-5-21-1-2-3-1001'; $AuthorizeOnly=$true\n"
+        )));
+        assert!(s.ends_with("# body"));
+        assert!(elevated_script(&sample(), "")
+            .unwrap()
+            .contains("$AuthorizeOnly=$false"));
+        for bad in [
+            SetupParams {
+                node_tag: "x';calc".into(),
+                ..sample()
+            },
+            SetupParams {
+                node_tag: "0123ABCD".into(),
+                ..sample()
+            },
+            SetupParams {
+                node_tag: "0123abcd ".into(),
+                ..sample()
+            },
+            SetupParams {
+                grant_sid: "S-1-5-21-1';calc".into(),
+                ..sample()
+            },
+            SetupParams {
+                pubkey: format!("{HOST_PUB}' ;calc"),
+                ..sample()
+            },
+        ] {
+            assert!(elevated_script(&bad, "").is_err(), "{bad:?}");
+        }
+    }
+
+    fn cfg_text(fp: &str, port: u16) -> String {
+        format!("{HOST_PUB_FP_HEADER}{fp}\nHost win\n  HostName 127.0.0.1\n  Port {port}\n")
+    }
+
+    #[test]
+    fn host_pub_fp_is_the_last_16_chars_of_the_base64_body() {
+        assert_eq!(host_pub_fp(HOST_PUB), "er9L0mbu51wKnu4D");
+        assert_eq!(host_pub_fp(HOST_PUB).len(), HOST_PUB_FP_LEN);
+    }
+
+    #[test]
+    fn existing_cfg_round_trips_through_the_header_and_port_line() {
+        let fp = host_pub_fp(HOST_PUB);
+        assert_eq!(
+            parse_existing_cfg(&cfg_text(&fp, 2230)),
+            Some(ExistingCfg {
+                port: 2230,
+                host_pub_fp: fp
+            })
+        );
+        assert_eq!(parse_existing_cfg("Host win\n  Port 2222\n"), None);
+        assert_eq!(
+            parse_existing_cfg(&format!("{HOST_PUB_FP_HEADER}abcdefghijklmnop\n")),
+            None
+        );
+        assert_eq!(parse_existing_cfg(&cfg_text("short", 2222)), None);
+    }
+
+    fn existing(pub_line: &str) -> ExistingCfg {
+        ExistingCfg {
+            port: 2222,
+            host_pub_fp: host_pub_fp(pub_line),
+        }
+    }
+
+    const OTHER_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINi4txAl0f2kFdzZnSvbedotWCWagfp1ALA4VoE0Uwju";
+
+    #[test]
+    fn verdict_none_when_no_config_or_same_windows() {
+        assert_eq!(
+            conflict_verdict(None, HOST_PUB, true, false),
+            Conflict::None
+        );
+        assert_eq!(
+            conflict_verdict(Some(&existing(HOST_PUB)), HOST_PUB, true, false),
+            Conflict::None
+        );
+    }
+
+    #[test]
+    fn verdict_other_instance_open_wins_over_everything() {
+        assert_eq!(
+            conflict_verdict(Some(&existing(OTHER_PUB)), HOST_PUB, true, true),
+            Conflict::OtherInstanceOpen
+        );
+        assert_eq!(
+            conflict_verdict(None, HOST_PUB, false, true),
+            Conflict::OtherInstanceOpen
+        );
+    }
+
+    #[test]
+    fn verdict_other_windows_live_when_fp_differs_and_port_is_listening() {
+        assert_eq!(
+            conflict_verdict(Some(&existing(OTHER_PUB)), HOST_PUB, true, false),
+            Conflict::OtherWindowsLive
+        );
+    }
+
+    #[test]
+    fn verdict_stale_when_fp_differs_and_nobody_listens() {
+        assert_eq!(
+            conflict_verdict(Some(&existing(OTHER_PUB)), HOST_PUB, false, false),
+            Conflict::Stale
+        );
+    }
+
+    #[test]
+    fn claude_md_snippet_is_generic() {
+        let s = claude_md_snippet();
+        assert!(s.contains("~/.local/bin/win") && s.contains("不会自动恢复"));
+        for cmd in ["run", "shot", "windows", "launch", "close", "get", "put"] {
+            assert!(s.contains(&format!("`win {cmd}")), "{cmd}");
+        }
+        assert!(!s.chars().any(|c| c.is_ascii_digit()), "不得含端口号");
+        assert!(!s.contains('@'), "不得含用户名@主机");
     }
 }
