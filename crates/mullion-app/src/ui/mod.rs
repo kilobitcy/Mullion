@@ -43,6 +43,7 @@ pub mod toolbar;
 pub mod transfer_panel;
 pub mod tunnel_popup;
 pub mod unlock;
+pub mod win_link_confirm;
 
 use std::sync::Arc;
 
@@ -307,6 +308,15 @@ pub struct UiState {
     /// F401:确认框的回答。`Some(true)` = 确认启动;`Some(false)` = 取消。
     /// 只承载意图:落确认标记 + 重走启动在 app.rs 施加点做。
     pub host_sshd_consent_reply: Option<bool>,
+
+    /// F402:开启 Windows 连接的危险确认框。`Some((generation, pane, subject))` = 开着;
+    /// `generation`+`pane` 是点菜单的那块(确认后 App 据此回到 `begin_win_open`,不按
+    /// 「当前活动标签」重新猜),`subject` 是展示串。
+    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
+    pub win_link_confirm: Option<(u64, mullion_core::layout::PaneId, String)>,
+    /// F402:确认框的回答。`Some(true)` = 确认开启;`Some(false)` = 取消。
+    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
+    pub win_link_confirm_reply: Option<bool>,
 
     /// 「分屏 → 显示/隐藏 pane 标题条」被点了(F83)。app.rs 消费后复位,
     /// 翻转 `Workspace::title_bars` 并重算几何(会改行数 → 必发 window_change)。
@@ -1299,6 +1309,10 @@ pub fn build_ui(
     if let Some(id) = ui_state.host_sshd_consent {
         let subject = host_sshd_consent::subject(id, frame.tunnels, frame.sessions);
         host_sshd_consent::show(ctx, &subject, &mut ui_state.host_sshd_consent_reply);
+    }
+    // F402:开启 Windows 连接的危险确认。同为模态,画在 F401 之后。
+    if let Some((_, _, subject)) = ui_state.win_link_confirm.clone() {
+        win_link_confirm::show(ctx, &subject, &mut ui_state.win_link_confirm_reply);
     }
     // F53:内置编辑器。排在确认框之后 —— 确认框是模态,该盖在编辑器上面。
     actions.editor = editor_window::show(ctx, t, editor);

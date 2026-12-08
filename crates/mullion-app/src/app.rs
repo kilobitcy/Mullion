@@ -3200,6 +3200,12 @@ enum Modal {
     ///
     /// **不进 `touched_store`**:它只写本机配置目录里的确认标记,不碰会话库。
     HostSshdConsent,
+    /// F402:开启 Windows 连接的危险确认框。没有输入框,但有一颗一按就让节点能
+    /// 操作本机的高危按钮,空格/回车会激活它 —— 不算模态的话按键既漏给远端
+    /// shell、又可能误触(T8)。
+    ///
+    /// **不进 `touched_store`**:它只写本机配置目录里的确认记录,不碰会话库。
+    WinLinkConfirm,
 }
 
 impl Modal {
@@ -3231,6 +3237,7 @@ impl Modal {
         Modal::MemoPopup,
         Modal::TunnelPopup,
         Modal::HostSshdConsent,
+        Modal::WinLinkConfirm,
     ];
 }
 
@@ -3274,6 +3281,7 @@ const DISMISS_ORDER: &[Modal] = &[
 /// - `OverwriteAlert`(F366):点外面关掉 = 静默丢掉重试机会,而失败的文件
 ///   此刻在传输面板里可能已经看不见了。
 /// - `HostSshdConsent`(F401):同 `Paste`,走 `egui::Modal` 自带的遮罩点击。
+/// - `WinLinkConfirm`(F402):同 `HostSshdConsent`。
 ///
 /// **这张表只作文档与完备性对照**(见下面
 /// `every_dialog_is_either_in_the_dismiss_order_or_explicitly_exempt`),
@@ -3283,6 +3291,7 @@ const DISMISS_ORDER: &[Modal] = &[
 #[allow(dead_code)]
 const DISMISS_EXEMPT: &[Modal] = &[
     Modal::HostSshdConsent,
+    Modal::WinLinkConfirm,
     Modal::Unlock,
     Modal::HostKey,
     Modal::Editor,
@@ -3363,6 +3372,8 @@ fn draft_baseline_is_in_vault(m: Modal) -> bool {
         Modal::TunnelPopup => false,
         // F401:确认框没有草稿;确认标记在本机配置目录,不在库里。
         Modal::HostSshdConsent => false,
+        // F402:同上,确认记录在本机配置目录。
+        Modal::WinLinkConfirm => false,
         // F46-a:迁移包弹窗里只有一串口令,库里的表跟它没有任何对应关系
         // (导入那一刻是整份替换磁盘文件,内存里的库根本不参与)。
         Modal::Pack => false,
@@ -3410,6 +3421,7 @@ fn dismiss_areas(ui: &crate::ui::UiState, m: Modal) -> Option<Vec<egui::Id>> {
     }
     match m {
         Modal::HostSshdConsent
+        | Modal::WinLinkConfirm
         | Modal::Unlock
         | Modal::HostKey
         | Modal::Editor
@@ -5543,6 +5555,8 @@ impl App {
             Modal::TunnelPopup => self.ui.tunnel_popup.is_some(),
             // F401:见 `Modal::HostSshdConsent` 的说明(T8)。
             Modal::HostSshdConsent => self.ui.host_sshd_consent.is_some(),
+            // F402:见 `Modal::WinLinkConfirm` 的说明(T8)。
+            Modal::WinLinkConfirm => self.ui.win_link_confirm.is_some(),
         })
     }
 
@@ -5592,6 +5606,8 @@ impl App {
             Modal::TunnelPopup => false,
             // F401:在 `DISMISS_EXEMPT` 里,问不到;没有草稿,如实答不脏。
             Modal::HostSshdConsent => false,
+            // F402:在 `DISMISS_EXEMPT` 里,问不到;没有草稿,如实答不脏。
+            Modal::WinLinkConfirm => false,
             // 分组管理器唯一的草稿就是那个「新建分组」输入框。
             Modal::GroupManager => !self.ui.group_name_buf.trim().is_empty(),
             Modal::TabProps => self.ui.tab_props.as_ref().is_some_and(|d| {
@@ -5736,6 +5752,7 @@ impl App {
             }
             Modal::TunnelPopup => self.ui.tunnel_popup = None,
             Modal::HostSshdConsent
+            | Modal::WinLinkConfirm
             | Modal::Unlock
             | Modal::HostKey
             | Modal::Editor
@@ -23835,6 +23852,10 @@ mod tests {
                     Modal::ALL.contains(&Modal::HostSshdConsent),
                     "HostSshdConsent 没登记进 Modal::ALL(T8/F401)"
                 ),
+                Modal::WinLinkConfirm => assert!(
+                    Modal::ALL.contains(&Modal::WinLinkConfirm),
+                    "WinLinkConfirm 没登记进 Modal::ALL(T8/F402)"
+                ),
                 Modal::Settings => assert!(
                     Modal::ALL.contains(&Modal::Settings),
                     "Settings 没登记进 Modal::ALL(T8)"
@@ -23944,6 +23965,7 @@ mod tests {
             Modal::MemoPopup,
             Modal::TunnelPopup,
             Modal::HostSshdConsent,
+            Modal::WinLinkConfirm,
         ] {
             check(m);
         }
@@ -24081,6 +24103,7 @@ mod tests {
                 Modal::Pack => "pack_dialog::show(",
                 // 豁免的十类不参与「点外面即关」,也就不需要排序。
                 Modal::HostSshdConsent
+                | Modal::WinLinkConfirm
                 | Modal::Unlock
                 | Modal::HostKey
                 | Modal::Editor
@@ -24135,6 +24158,7 @@ mod tests {
     fn the_exemptions_are_exactly_the_ten_that_would_lose_something() {
         let want = [
             Modal::HostSshdConsent,
+            Modal::WinLinkConfirm,
             Modal::Unlock,
             Modal::HostKey,
             Modal::Editor,
@@ -28842,6 +28866,28 @@ mod tests {
             .expect("确认后没重走启动");
         assert!(consent < restart, "先启动再记确认:重走时闸又会弹一次");
         assert!(arm.contains("if ok {"), "取消也会启动");
+    }
+
+    /// F402/T8:开启 Windows 连接的确认框开着时键盘归 egui,不漏给远端 shell;
+    /// 同时登记进 `Modal::ALL` 与 `DISMISS_EXEMPT`。
+    ///
+    /// 自证会变红:删掉 `modal_open` 里 `WinLinkConfirm` 那一臂。
+    #[test]
+    fn the_win_link_confirm_is_a_modal_and_registered() {
+        let src = strip_comments(prod_src());
+        assert!(
+            body_of(&src, "fn modal_open(")
+                .contains("Modal::WinLinkConfirm => self.ui.win_link_confirm.is_some()"),
+            "Windows 连接确认框没算进模态:按键会漏给远端 shell(T8)"
+        );
+        assert!(
+            Modal::ALL.contains(&Modal::WinLinkConfirm),
+            "没进 Modal::ALL"
+        );
+        assert!(
+            DISMISS_EXEMPT.contains(&Modal::WinLinkConfirm),
+            "没进 DISMISS_EXEMPT"
+        );
     }
 
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),

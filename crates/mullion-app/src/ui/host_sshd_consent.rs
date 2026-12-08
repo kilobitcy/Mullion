@@ -36,7 +36,7 @@ pub fn subject(id: TunnelId, tunnels: &[TunnelRecord], sessions: &[SessionRecord
 ///
 /// 吞掉而不是只读:否则带焦点的按钮会把回车当激活键(egui `Context::interact`
 /// 里 `Space || Enter` → `fake_primary_click`)。
-fn swallow_enter(events: &mut Vec<egui::Event>) -> bool {
+pub(crate) fn swallow_enter(events: &mut Vec<egui::Event>) -> bool {
     let mut pressed = false;
     events.retain(|e| match e {
         egui::Event::Key {
@@ -55,7 +55,7 @@ fn swallow_enter(events: &mut Vec<egui::Event>) -> bool {
 /// 「我了解风险,启动」按钮的感知:只认鼠标点击,**不可获得键盘焦点**。
 /// 可聚焦的话 Tab 移过去再按空格/回车就能激活(egui 0.30 `Context::interact`:
 /// `sense.click && has_focus && (Space || Enter)`)。
-const CONFIRM_SENSE: egui::Sense = egui::Sense {
+pub(crate) const CONFIRM_SENSE: egui::Sense = egui::Sense {
     click: true,
     drag: false,
     focusable: false,
