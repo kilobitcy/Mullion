@@ -1297,8 +1297,9 @@ pub fn build_ui(
     );
     // F401:联动 sshd 的危险确认。画在隧道浮层之后 —— 启动请求可能就是从
     // 浮层发出的,确认框得盖在它上面。
-    if ui_state.host_sshd_consent.is_some() {
-        host_sshd_consent::show(ctx, &mut ui_state.host_sshd_consent_reply);
+    if let Some(id) = ui_state.host_sshd_consent {
+        let subject = host_sshd_consent::subject(id, frame.tunnels, frame.sessions);
+        host_sshd_consent::show(ctx, &subject, &mut ui_state.host_sshd_consent_reply);
     }
     // F53:内置编辑器。排在确认框之后 —— 确认框是模态,该盖在编辑器上面。
     actions.editor = editor_window::show(ctx, t, editor);

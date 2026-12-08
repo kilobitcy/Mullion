@@ -13818,8 +13818,18 @@ impl App {
             }
             match crate::host_sshd::start()? {
                 crate::host_sshd::Started::ByUs => {
-                    if let Some(d) = dir.as_deref() {
-                        let _ = crate::host_sshd::claim(d);
+                    // 认领失败 = 我们拉起的 sshd 没有标记,`verdict` 对它恒 Keep,
+                    // 永远不停。宁可当场停掉报错(此时还没 issue,无 token 可漏)。
+                    let claimed = match dir.as_deref() {
+                        Some(d) => crate::host_sshd::claim(d).map_err(|e| e.to_string()),
+                        None => Err("找不到本机配置目录".to_string()),
+                    };
+                    if let Err(e) = claimed {
+                        let stopped = crate::host_sshd::stop();
+                        return Err(match stopped {
+                            Ok(()) => format!("没能记下 sshd 由 Mullion 启动({e}),已停掉它"),
+                            Err(s) => format!("没能记下 sshd 由 Mullion 启动({e}),且{s}"),
+                        });
                     }
                     sshd_note = Some("已启动本机 sshd");
                 }
@@ -27388,6 +27398,26 @@ mod tests {
             "闸在会失败的步骤之前:那些步骤失败时 sshd 已起、token 已发,无人 release"
         );
         assert!(gate < start && start < issue && issue < sink && sink < insert);
+        // 复核 M1:我们拉起的 sshd 认领失败,必须当场停掉并返回 —— 否则无标记
+        // 的 sshd 被 `verdict` 判恒 Keep,永不停。
+        let by_us = &st[pos("crate::host_sshd::Started::ByUs =>")..issue];
+        let by_us = &by_us[..by_us
+            .find("crate::host_sshd::Started::AlreadyRunning")
+            .unwrap()];
+        let claim = by_us
+            .find("crate::host_sshd::claim(d)")
+            .expect("ByUs 没认领");
+        let stop = by_us
+            .find("crate::host_sshd::stop()")
+            .expect("认领失败没停 sshd");
+        let ret = by_us[stop..]
+            .find("return Err(")
+            .expect("认领失败没返回错误");
+        assert!(claim < stop && ret > 0);
+        assert!(
+            !by_us.contains("let _ = crate::host_sshd::claim("),
+            "认领结果被吞了"
+        );
         let tail = &st[issue..insert];
         assert!(
             !tail.contains("return") && !tail.contains(")?"),
