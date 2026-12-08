@@ -268,6 +268,15 @@ mod scm {
         }
     }
 
+    /// 服务是否存在(F402:区分「没装」与「装了没跑」)。
+    pub fn exists() -> Result<bool, u32> {
+        match open(SERVICE_QUERY_STATUS) {
+            Ok(_) => Ok(true),
+            Err(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn start() -> Result<super::Started, u32> {
         let (_m, s) = open(SERVICE_START | SERVICE_QUERY_STATUS)?;
         unsafe {
@@ -314,6 +323,18 @@ pub fn stop() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Ok(())
+    }
+}
+
+/// sshd 服务是否已安装(F402 开启流程探测用)。
+pub fn exists() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        scm::exists().map_err(|c| format!("查询 sshd 服务失败(Windows 错误 {c})"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅 Windows 支持".into())
     }
 }
 
