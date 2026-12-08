@@ -38,7 +38,8 @@ win/ssh ─► 127.0.0.1:2222 ══Mullion -R══► 127.0.0.1:22 sshd(Sessio
 - `win-setup.ps1` 新增 `-NodeTag`(公钥标记 `mullion-win:<NodeTag>`,每节点一行互不覆盖)、`-GrantSid`(SDDL 授给 Mullion 运行账户,提权身份不符则拒绝)、`-AuthorizeOnly`(只登记公钥,要求 sshd 已装)。一键路径由 Mullion 经 `-EncodedCommand` 提权运行,脚本不落盘;手工 `-File -PubKey ...` 旧用法仍可用。
 - `win-teardown.ps1` 删除所有 `mullion-win` / `mullion-win:<tag>` 标记的公钥。
 - 节点侧 `win` 默认读 `~/.ssh/mullion-win.config`(`WIN_SSH_CONFIG` 可覆盖),新增 `win get <远端> [本地]` / `win put <本地> [远端]`,取代裸 `scp win:`。
-- 以上 PowerShell 改动未经解析器/实机验证,见 Release 人工验收清单。
+- C2(开启流程编排)已落地:`win_open` 状态机 + `win_host`(提权 `ShellExecuteExW runas`、现编辅助件)+ `win_run`(节点 exec)+ App 接线;**尚无 UI 入口(C3)**。无会话记录的连接(CLI 直连/快速连接)暂不支持;Windows 用户名限 ASCII;提权已发出后取消只是停止等待,装配可能仍在后台完成。
+- 以上 PowerShell 与 Windows 侧 Rust 改动未经解析器/实机验证,见 Release 人工验收清单。
 
 ## 装配(一次性)
 
