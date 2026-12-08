@@ -104,18 +104,46 @@ pub fn sshd_config_has_marker(text: &str) -> bool {
     text.contains("# mullion-win BEGIN")
 }
 
+/// F-2:`ensure` 拿到装配锁之后的实际模式。等锁期间前一个流程可能已经装好(取消后重开、
+/// 两个节点并发开启),此时照旧计划提权就是白弹一次 UAC。
+///
+/// - `requested == Skip`:不提权,也不重探;
+/// - 否则以重探结果为准(可降可升;重探报错/拒绝 → 中止,不按旧计划动 sshd);
+/// - `reauth`(自检判「公钥未登记」后的再授权):标记在而公钥确实没登记,重探必说 Skip,
+///   此时不许降,至少 `AuthorizeOnly`。
+pub fn replan_under_lock(
+    requested: EnsureMode,
+    reauth: bool,
+    reprobe: impl FnOnce() -> Result<EnsureMode, String>,
+) -> Result<EnsureMode, String> {
+    if requested == EnsureMode::Skip {
+        return Ok(EnsureMode::Skip);
+    }
+    Ok(match reprobe()? {
+        EnsureMode::Skip if reauth => EnsureMode::AuthorizeOnly,
+        m => m,
+    })
+}
+
 /// 本机事实 + 主机公钥(若文件已存在)+ 当前用户名。
 pub fn probe(tag: &str) -> Result<Probe, String> {
     imp::probe(tag)
 }
 
-/// 按 mode 提权装配(Skip 不提权),成功返回规整的主机公钥。
-/// 阻塞(等 UAC 与脚本跑完,最长 10 分钟)——**只能在 spawn_blocking 里调**。
-pub fn ensure(mode: EnsureMode, node_pubkey: &str, tag: &str) -> Result<String, String> {
-    imp::ensure(mode, node_pubkey, tag)
+/// 按 mode 提权装配(Skip 不提权),成功返回规整的主机公钥。全程持进程内装配锁
+/// (与 `prepare_helpers` 互斥),拿到锁后按 `replan_under_lock` 重定实际模式。
+/// 阻塞(等锁、等 UAC 与脚本跑完,最长 10 分钟)——**只能在 spawn_blocking 里调**。
+pub fn ensure(
+    mode: EnsureMode,
+    reauth: bool,
+    node_pubkey: &str,
+    tag: &str,
+) -> Result<String, String> {
+    imp::ensure(mode, reauth, node_pubkey, tag)
 }
 
-/// 写 desktop.ps1 / MullionWin.cs,按 `helpers_up_to_date` 决定是否现编 DLL(60s 超时)。阻塞。
+/// 写 desktop.ps1 / MullionWin.cs,按 `helpers_up_to_date` 决定是否现编 DLL(60s 超时)。
+/// 全程持装配锁(两个流程并发写同一批文件/同编一个 DLL 会互相踩)。阻塞。
 pub fn prepare_helpers() -> Result<(), String> {
     imp::prepare_helpers()
 }
@@ -179,7 +207,16 @@ mod imp {
         }
     }
 
-    pub fn probe(tag: &str) -> Result<Probe, String> {
+    /// 提权装配与现编辅助件的进程内互斥锁。只在 spawn_blocking 线程里拿,不碰事件循环。
+    static SETUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn setup_lock() -> std::sync::MutexGuard<'static, ()> {
+        // 前一个持锁线程 panic 不影响锁保护的东西(锁只用来排队),照常拿
+        SETUP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 本机此刻的规划(`probe` 与锁内重探同一份逻辑)。
+    fn plan_now(tag: &str) -> Result<Result<EnsureMode, String>, String> {
         let sshd_exists = host_sshd::exists()?;
         let sshd_running = sshd_exists && host_sshd::state() == host_sshd::SshdState::Running;
         let cfg_marker = env_path("ProgramData")
@@ -187,12 +224,16 @@ mod imp {
             .and_then(|d| std::fs::read_to_string(d.join("ssh").join("sshd_config")).ok())
             .is_some_and(|t| sshd_config_has_marker(&t));
         let authorized = local_helper_dir()?.join(authorized_marker(tag)).exists();
-        let mode = crate::win_open::plan_windows(crate::win_open::WinFacts {
+        Ok(crate::win_open::plan_windows(crate::win_open::WinFacts {
             sshd_exists,
             sshd_running,
             cfg_marker,
             authorized_marker: authorized,
-        });
+        }))
+    }
+
+    pub fn probe(tag: &str) -> Result<Probe, String> {
+        let mode = plan_now(tag)?;
         let user =
             std::env::var("USERNAME").map_err(|_| "读不到当前 Windows 用户名".to_string())?;
         win_link::validate_win_user(&user)
@@ -265,7 +306,14 @@ mod imp {
         Ok(code)
     }
 
-    pub fn ensure(mode: EnsureMode, node_pubkey: &str, tag: &str) -> Result<String, String> {
+    pub fn ensure(
+        mode: EnsureMode,
+        reauth: bool,
+        node_pubkey: &str,
+        tag: &str,
+    ) -> Result<String, String> {
+        let _lock = setup_lock();
+        let mode = replan_under_lock(mode, reauth, || plan_now(tag)?)?;
         if mode != EnsureMode::Skip {
             let params = win_link::SetupParams {
                 pubkey: node_pubkey.to_string(),
@@ -299,6 +347,7 @@ mod imp {
     }
 
     pub fn prepare_helpers() -> Result<(), String> {
+        let _lock = setup_lock();
         let dir = local_helper_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建辅助目录失败:{e}"))?;
         let cs = dir.join("MullionWin.cs");
@@ -354,7 +403,7 @@ mod imp {
     pub fn probe(_tag: &str) -> Result<Probe, String> {
         Err("仅 Windows 支持".into())
     }
-    pub fn ensure(_m: EnsureMode, _k: &str, _tag: &str) -> Result<String, String> {
+    pub fn ensure(_m: EnsureMode, _r: bool, _k: &str, _tag: &str) -> Result<String, String> {
         Err("仅 Windows 支持".into())
     }
     pub fn prepare_helpers() -> Result<(), String> {
@@ -450,6 +499,40 @@ mod tests {
     }
 
     #[test]
+    fn replan_under_lock_trusts_the_fresh_probe() {
+        use EnsureMode::*;
+        let ok = |m| move || Ok(m);
+        // 前一个流程已装好:本轮不再弹 UAC(Full → Skip / AuthorizeOnly)
+        assert_eq!(replan_under_lock(Full, false, ok(Skip)), Ok(Skip));
+        assert_eq!(
+            replan_under_lock(Full, false, ok(AuthorizeOnly)),
+            Ok(AuthorizeOnly)
+        );
+        assert_eq!(replan_under_lock(AuthorizeOnly, false, ok(Skip)), Ok(Skip));
+        // 期间环境退化:按新事实升级
+        assert_eq!(replan_under_lock(AuthorizeOnly, false, ok(Full)), Ok(Full));
+        assert_eq!(replan_under_lock(Full, false, ok(Full)), Ok(Full));
+        // 自检判「公钥未登记」后的再授权:标记在但公钥确实没登记,重探必然说 Skip —— 不许降
+        assert_eq!(
+            replan_under_lock(AuthorizeOnly, true, ok(Skip)),
+            Ok(AuthorizeOnly)
+        );
+        assert_eq!(replan_under_lock(AuthorizeOnly, true, ok(Full)), Ok(Full));
+        // 重探失败/拒绝:照实中止,不按旧计划去动 sshd
+        assert_eq!(
+            replan_under_lock(Full, false, || Err("不是 Mullion 配置的".into())),
+            Err("不是 Mullion 配置的".into())
+        );
+        // Skip 不提权,也不重探
+        assert_eq!(
+            replan_under_lock(Skip, false, || -> Result<EnsureMode, String> {
+                panic!("Skip 不该重探")
+            }),
+            Ok(Skip)
+        );
+    }
+
+    #[test]
     fn sshd_config_marker_is_detected() {
         assert!(sshd_config_has_marker(
             "Port 22\n# mullion-win BEGIN\nPort 2222\n"
@@ -461,7 +544,7 @@ mod tests {
     #[test]
     fn io_is_windows_only_elsewhere() {
         assert_eq!(probe("0a1b2c3d").unwrap_err(), "仅 Windows 支持");
-        assert!(ensure(EnsureMode::Skip, "k", "0a1b2c3d").is_err());
+        assert!(ensure(EnsureMode::Skip, false, "k", "0a1b2c3d").is_err());
         assert!(prepare_helpers().is_err());
     }
 }

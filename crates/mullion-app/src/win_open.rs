@@ -93,6 +93,8 @@ pub enum Act {
     ProbeWindows,
     EnsureWindows {
         mode: EnsureMode,
+        /// 自检判「公钥未登记」后的再授权:`win_host::ensure` 锁内重探时不得降成 Skip。
+        reauth: bool,
     },
     CheckNode,
     PrepareHelpers,
@@ -213,7 +215,10 @@ impl Flow {
                             Act::CheckNode
                         } else {
                             self.stage = Stage::Ensure { reauth: false };
-                            Act::EnsureWindows { mode }
+                            Act::EnsureWindows {
+                                mode,
+                                reauth: false,
+                            }
                         }
                     }
                 },
@@ -230,7 +235,10 @@ impl Flow {
                                 Act::PrepareHelpers
                             } else {
                                 self.stage = Stage::Ensure { reauth: false };
-                                Act::EnsureWindows { mode: self.mode }
+                                Act::EnsureWindows {
+                                    mode: self.mode,
+                                    reauth: false,
+                                }
                             }
                         }
                         Conflict::OtherWindowsLive => self.abort(
@@ -338,6 +346,7 @@ impl Flow {
                     self.stage = Stage::Ensure { reauth: true };
                     Act::EnsureWindows {
                         mode: EnsureMode::AuthorizeOnly,
+                        reauth: true,
                     }
                 }
                 SelfCheck::KeyNotAuthorized => {
@@ -415,7 +424,8 @@ mod tests {
         assert_eq!(
             f.on(probe(EnsureMode::Full, None)),
             Act::EnsureWindows {
-                mode: EnsureMode::Full
+                mode: EnsureMode::Full,
+                reauth: false,
             }
         );
         assert_eq!(f.on(Ev::WindowsReady(Ok(HOST_PUB.into()))), Act::CheckNode);
@@ -457,13 +467,30 @@ mod tests {
         assert_eq!(
             f.on(no_cfg()),
             Act::EnsureWindows {
-                mode: EnsureMode::Skip
+                mode: EnsureMode::Skip,
+                reauth: false,
             }
         );
         // 公钥探测时已有:装配后不再二次 CheckNode
         assert_eq!(
             f.on(Ev::WindowsReady(Ok(HOST_PUB.into()))),
             Act::PrepareHelpers
+        );
+    }
+
+    /// F-2:首轮装配 `reauth: false`(`win_host::ensure` 锁内重探后可降级免 UAC);
+    /// 只有自检判「公钥未登记」后的那次才 `reauth: true`(重探必说 Skip,不许降)。
+    #[test]
+    fn first_pass_authorize_only_is_not_marked_as_reauth() {
+        let (mut f, _) = Flow::start(ctx());
+        f.on(Ev::NodeKey(Ok(NODE_PUB.into())));
+        f.on(probe(EnsureMode::AuthorizeOnly, Some(HOST_PUB)));
+        assert_eq!(
+            f.on(no_cfg()),
+            Act::EnsureWindows {
+                mode: EnsureMode::AuthorizeOnly,
+                reauth: false,
+            }
         );
     }
 
@@ -489,7 +516,8 @@ mod tests {
         assert_eq!(
             f.on(foreign_cfg(false)),
             Act::EnsureWindows {
-                mode: EnsureMode::Full
+                mode: EnsureMode::Full,
+                reauth: false,
             }
         );
     }
@@ -501,7 +529,8 @@ mod tests {
         assert_eq!(
             f.on(probe(EnsureMode::Full, None)),
             Act::EnsureWindows {
-                mode: EnsureMode::Full
+                mode: EnsureMode::Full,
+                reauth: false,
             }
         );
         assert_eq!(f.on(Ev::WindowsReady(Ok(HOST_PUB.into()))), Act::CheckNode);
@@ -625,7 +654,8 @@ mod tests {
         assert_eq!(
             f.on(Ev::SelfChecked(SelfCheck::KeyNotAuthorized)),
             Act::EnsureWindows {
-                mode: EnsureMode::AuthorizeOnly
+                mode: EnsureMode::AuthorizeOnly,
+                reauth: true,
             }
         );
         assert_eq!(

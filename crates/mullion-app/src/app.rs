@@ -14019,10 +14019,11 @@ impl App {
                         send(Ev::Probed(crate::win_host::probe(&tag)));
                     });
                 }
-                Act::EnsureWindows { mode } => {
+                Act::EnsureWindows { mode, reauth } => {
                     self._runtime.spawn_blocking(move || {
                         send(Ev::WindowsReady(crate::win_host::ensure(
                             mode,
+                            reauth,
                             &node_pubkey,
                             &tag,
                         )));
