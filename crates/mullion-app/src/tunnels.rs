@@ -16,6 +16,16 @@ use mullion_store::{SessionId, TunnelId, TunnelRecord};
 struct Live {
     handle: TunnelHandle,
     state: TunnelState,
+    /// F401:联动 sshd 的隧道才有。停止 / Failed 时交出去 release。
+    token: Option<crate::host_sshd::Token>,
+}
+
+/// 从表里摘下来的隧道。**丢弃它 = 立即发停止信号**(TunnelHandle 的 Drop),
+/// 但联动 sshd 的隧道必须交给收尾任务,见 `App::stop_tunnel`。
+#[must_use = "联动 sshd 的隧道要交给收尾任务,不能直接丢"]
+pub struct Retired {
+    pub handle: TunnelHandle,
+    pub token: Option<crate::host_sshd::Token>,
 }
 
 /// 当前所有在跑/跑挂了的隧道。
@@ -25,16 +35,27 @@ pub struct TunnelRuntime {
 }
 
 impl TunnelRuntime {
-    /// 登记一条刚起来的隧道。同 id 已存在时**先停旧的**再换 —— 否则旧那条
-    /// 的 listener 还占着端口,新的根本 bind 不上。
-    pub fn insert(&mut self, id: TunnelId, handle: TunnelHandle) {
-        self.live.insert(
-            id,
-            Live {
-                handle,
-                state: TunnelState::Connecting,
-            },
-        );
+    /// 登记一条刚起来的隧道。同 id 已存在时把旧的交回(调用方负责收尾),
+    /// 不再静默丢弃 —— 旧那条若联动 sshd,它的凭据也在里面。
+    pub fn insert(
+        &mut self,
+        id: TunnelId,
+        handle: TunnelHandle,
+        token: Option<crate::host_sshd::Token>,
+    ) -> Option<Retired> {
+        self.live
+            .insert(
+                id,
+                Live {
+                    handle,
+                    state: TunnelState::Connecting,
+                    token,
+                },
+            )
+            .map(|l| Retired {
+                handle: l.handle,
+                token: l.token,
+            })
     }
 
     /// 收到一次状态上报。返回**上一个**状态,供调用方判断跃迁(失败 toast
@@ -42,7 +63,8 @@ impl TunnelRuntime {
     ///
     /// id 不在表里 = 用户已经停止或删除了这条隧道,而这是一条在途的旧消息,
     /// 直接丢弃。隧道不属于 `Workspace`,用不上 `PaneOpened` 那套世代号;
-    /// 「还在不在表里」本身就是这里唯一需要的判据。
+    /// 「还在不在表里」本身就是这里唯一需要的判据。F401 的 sshd 收尾不走这里,
+    /// 走 `Retired` + `Token`。
     pub fn set_state(&mut self, id: TunnelId, state: TunnelState) -> Option<TunnelState> {
         let live = self.live.get_mut(&id)?;
         Some(std::mem::replace(&mut live.state, state))
@@ -52,11 +74,18 @@ impl TunnelRuntime {
         self.live.get(&id).map(|l| &l.state)
     }
 
-    /// 停止并从表里摘掉。摘掉即释放 `TunnelHandle`,端口随之放开。
-    pub fn stop(&mut self, id: TunnelId) {
-        if let Some(live) = self.live.remove(&id) {
-            live.handle.stop();
-        }
+    /// 从表里摘掉并交回。**不再自己调 `handle.stop()`** —— 交给调用方决定是
+    /// 立即丢弃(Drop 即发停止信号)还是等收尾。
+    pub fn stop(&mut self, id: TunnelId) -> Option<Retired> {
+        self.live.remove(&id).map(|l| Retired {
+            handle: l.handle,
+            token: l.token,
+        })
+    }
+
+    /// F401:隧道进入 Failed 时取走凭据(监管任务已经结束,不需要等)。只能取一次。
+    pub fn take_token(&mut self, id: TunnelId) -> Option<crate::host_sshd::Token> {
+        self.live.get_mut(&id)?.token.take()
     }
 
     /// 每帧交给 UI 的快照。
@@ -944,6 +973,72 @@ mod tests {
         };
         faults.on_state(TunnelId(1), &recon);
         assert!(faults.snapshot().is_empty(), "离开运行中:提示作废");
+    }
+
+    /// 一条拨 `127.0.0.1:1`(必然拒绝)的 `-D` 隧道:只为拿到一个真 `TunnelHandle`。
+    /// 须在 tokio 运行时里调(`spawn_tunnel` 内部 `tokio::spawn`)。
+    async fn dummy_handle() -> TunnelHandle {
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let known = Arc::new(Mutex::new(mullion_ssh::known_hosts::KnownHosts::new()));
+        let dial = mullion_ssh::tunnel::TunnelDial {
+            cfg: mullion_ssh::config::SshConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                user: "u".into(),
+                auth: mullion_ssh::config::AuthMethod::Password("x".into()),
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+                hops: Vec::new(),
+            },
+            first_policy: Arc::new(mullion_ssh::known_hosts::TofuAccept::new(known.clone())),
+            retry_policy: Arc::new(mullion_ssh::known_hosts::TofuAccept::new(known)),
+        };
+        mullion_ssh::tunnel::spawn_tunnel(
+            mullion_ssh::tunnel::Forward::Dynamic { listener },
+            dial,
+            Arc::new(|_| {}),
+        )
+    }
+
+    /// F401:停止时把句柄和凭据一起交出去 —— 收尾任务要等句柄真结束才 release。
+    #[tokio::test]
+    async fn stopping_hands_back_the_handle_and_its_token() {
+        let mut rt = TunnelRuntime::default();
+        let mut ledger = crate::host_sshd::Ledger::default();
+        let tok = ledger.issue(TunnelId(1));
+        assert!(rt
+            .insert(TunnelId(1), dummy_handle().await, Some(tok))
+            .is_none());
+        let r = rt.stop(TunnelId(1)).expect("在表里就必须交回");
+        assert_eq!(r.token, Some(tok));
+        assert!(rt.stop(TunnelId(1)).is_none());
+    }
+
+    /// F401:同 id 重复 insert 把旧的(连同凭据)交回,不再静默丢弃。
+    #[tokio::test]
+    async fn inserting_over_a_live_id_hands_back_the_old_one() {
+        let mut rt = TunnelRuntime::default();
+        let mut ledger = crate::host_sshd::Ledger::default();
+        let tok = ledger.issue(TunnelId(1));
+        let _ = rt.insert(TunnelId(1), dummy_handle().await, Some(tok));
+        let old = rt
+            .insert(TunnelId(1), dummy_handle().await, None)
+            .expect("旧的必须交回");
+        assert_eq!(old.token, Some(tok));
+    }
+
+    /// F401:Failed 之后凭据只能取一次 —— 再点停止不会重复 release。
+    #[tokio::test]
+    async fn the_token_of_a_failed_tunnel_can_be_taken_once() {
+        let mut rt = TunnelRuntime::default();
+        let mut ledger = crate::host_sshd::Ledger::default();
+        let tok = ledger.issue(TunnelId(1));
+        let _ = rt.insert(TunnelId(1), dummy_handle().await, Some(tok));
+        assert_eq!(rt.take_token(TunnelId(1)), Some(tok));
+        assert_eq!(rt.take_token(TunnelId(1)), None);
+        assert_eq!(rt.stop(TunnelId(1)).unwrap().token, None);
     }
 
     #[test]

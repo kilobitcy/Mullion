@@ -207,6 +207,11 @@ pub enum UserEvent {
         id: mullion_store::TunnelId,
         fault: Option<String>,
     },
+    /// F401:一条联动 sshd 的隧道已经收尾完毕(`stop_and_wait` 返回了),
+    /// 本机侧 socket 已断。这时才轮到判断要不要停 sshd。
+    HostSshdRelease {
+        token: crate::host_sshd::Token,
+    },
     /// F50/D6:侧栏的 sftp channel 开好了(或者没开成)——蹭会话已建立的连接
     /// (`SftpClient::open` 签名里没有网络参数),登录目录已 `canonicalize(".")`
     /// 过。`generation` 是 S1 路由键:按它找属主标签,不用活动标签接
@@ -2602,6 +2607,8 @@ pub struct App {
     heartbeat_at: Instant,
     /// F338:**别的实例**里正在跑的隧道(只读快照,来自 `tunnel-state/` 目录)。
     tunnel_others: Vec<mullion_store::OtherTunnel>,
+    /// F401:本实例联动启动发出去、还没 release 的凭据。
+    host_sshd_ledger: crate::host_sshd::Ledger,
     /// F338:上一次发布出去的本实例隧道表。「没变就不重写」的比较基准;
     /// `None` = 还没发布过。
     tunnel_published: Option<Vec<(mullion_store::TunnelId, mullion_store::RemoteTunnelState)>>,
@@ -3486,6 +3493,7 @@ impl App {
             heartbeat_at: Instant::now()
                 - Duration::from_secs(mullion_store::HEARTBEAT_INTERVAL_SECS),
             tunnel_others: Vec::new(),
+            host_sshd_ledger: Default::default(),
             tunnel_published: None,
             tunnel_others_read_at: Instant::now(),
             tunnel_autostart: None,
@@ -13637,6 +13645,38 @@ impl App {
         }
     }
 
+    /// **所有**停止隧道的入口都走这里(F401)。普通隧道直接丢弃 = 立即停;
+    /// 联动 sshd 的隧道交给收尾任务:等监管任务真正结束(本机侧 socket 已断)
+    /// 之后才发 `HostSshdRelease` —— 顺序反过来的话,停了 sshd 已有会话照样在跑(实测 E2)。
+    fn stop_tunnel(&mut self, id: mullion_store::TunnelId) {
+        if let Some(r) = self.tunnels.stop(id) {
+            self.retire(r);
+        }
+    }
+
+    fn retire(&mut self, r: crate::tunnels::Retired) {
+        let crate::tunnels::Retired { mut handle, token } = r;
+        let Some(token) = token else {
+            drop(handle);
+            return;
+        };
+        let proxy = self.proxy.clone();
+        self._runtime.spawn(async move {
+            handle.stop_and_wait(Duration::from_secs(5)).await;
+            let _ = proxy.send_event(UserEvent::HostSshdRelease { token });
+        });
+    }
+
+    /// F401:凭据回收。账本认得这张凭据才往下判(重复 release 是 no-op)。
+    fn on_host_sshd_release(&mut self, token: crate::host_sshd::Token) {
+        if self.host_sshd_ledger.release(token) {
+            self.evaluate_host_sshd();
+        }
+    }
+
+    /// F401:判断要不要停本机 sshd。Task 7 实现。
+    fn evaluate_host_sshd(&mut self) {}
+
     /// F111/F112/F113:按一条隧道记录起一条转发。
     ///
     /// `-L`/`-D` 的顺序是**先占本机端口、再建 SSH**(设计 S1):端口被占用
@@ -13748,7 +13788,10 @@ impl App {
                 sink,
             )
         };
-        self.tunnels.insert(id, handle);
+        // F401:同 id 的旧隧道交回来了 —— 照样走收尾,凭据不能丢。
+        if let Some(old) = self.tunnels.insert(id, handle, None) {
+            self.retire(old);
+        }
         self.publish_tunnel_state(false);
         if !auto {
             self.ui
@@ -13839,7 +13882,7 @@ impl App {
             }
             TunnelOut::Stop(id) => {
                 self.forget_tunnel_autostart(id);
-                self.tunnels.stop(id);
+                self.stop_tunnel(id);
                 self.publish_tunnel_state(false);
                 if let Some(p) = self.ui.tunnel_popup.as_mut() {
                     p.errors.remove(&id);
@@ -13924,6 +13967,12 @@ impl App {
         };
         self.tunnel_target_faults.on_state(id, &state);
         self.publish_tunnel_state(false);
+        // F401:Failed = 监管任务已经放弃并结束,本机侧 socket 已断,直接 release。
+        if matches!(state, mullion_ssh::tunnel::TunnelState::Failed(_)) {
+            if let Some(token) = self.tunnels.take_token(id) {
+                self.on_host_sshd_release(token);
+            }
+        }
         // F368:自动拉起的那条还没跑起来就挂了 → 停掉、重新发布(否则别的
         // 窗口一直显示「在另一个窗口连接中…」)、**不播** F115 toast(N 条
         // 就是 N 个 toast),计进状态栏「N 条未自动启动」。
@@ -13935,7 +13984,7 @@ impl App {
             });
         if verdict == crate::tunnels::AutoVerdict::StopSilently {
             log::info!(target: "mullion", "隧道 {} 未自动启动: {state:?}", id.0);
-            self.tunnels.stop(id);
+            self.stop_tunnel(id);
             self.publish_tunnel_state(false);
             mark_ui_dirty!(self.ui_dirty);
             self.request_ui_redraw();
@@ -14557,6 +14606,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.accept_automation_done(generation, pane, outcome);
             }
             UserEvent::TunnelState { id, state } => self.accept_tunnel_state(id, state),
+            UserEvent::HostSshdRelease { token } => self.on_host_sshd_release(token),
             UserEvent::TunnelTarget { id, fault } => {
                 let tunnels = &self.tunnels;
                 if self
@@ -16899,7 +16949,7 @@ impl ApplicationHandler<UserEvent> for App {
                         )
                     });
                     for tid in stop {
-                        self.tunnels.stop(tid);
+                        self.stop_tunnel(tid);
                     }
                     self.publish_tunnel_state(false);
                     if let Some(store) = self.store.as_mut() {
@@ -17055,7 +17105,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // tokio runtime、要 bind 端口,三样在闭包里都够不着。
                 if let Some(id) = self.ui.tunnel_stop_request.take() {
                     self.forget_tunnel_autostart(id);
-                    self.tunnels.stop(id);
+                    self.stop_tunnel(id);
                     self.publish_tunnel_state(false);
                     self.ui.set_toast(crate::ui::toast::Kind::Ok, "已停止隧道");
                 }
@@ -18972,6 +19022,7 @@ fn user_event_marks_dirty(e: &UserEvent) -> bool {
         | AutomationDone(_, _, _)
         | TunnelState { .. }
         | TunnelTarget { .. }
+        | HostSshdRelease { .. }
         | SftpOpened { .. }
         | SftpListed { .. }
         | RevealStat { .. }
@@ -20098,10 +20149,7 @@ mod tests {
         let branch = &body[body
             .find("AutoVerdict::StopSilently")
             .expect("没有静默停分支")..toast];
-        assert!(
-            branch.contains("self.tunnels.stop(id);"),
-            "失败的那条没停掉"
-        );
+        assert!(branch.contains("self.stop_tunnel(id);"), "失败的那条没停掉");
         assert!(
             branch.contains("self.publish_tunnel_state(false);"),
             "没重新发布 —— 别的窗口一直显示「在另一个窗口连接中…」"
@@ -20171,7 +20219,7 @@ mod tests {
         assert!(ap.contains("self.start_tunnel(id, crate::tunnels::StartMode::Manual)"));
         assert!(ap.contains("p.errors.insert("), "启动失败没写进行内");
         assert!(ap.contains("self.ui.set_error(e)"), "启动失败没落顶栏");
-        assert!(ap.contains("self.tunnels.stop(id)"));
+        assert!(ap.contains("self.stop_tunnel(id)"));
         assert!(ap.contains("self.publish_tunnel_state(false)"));
         assert!(ap.contains("ManagerMode::Tunnels"));
         // F378:「编辑」「+ 新建隧道」两条跳转都要过草稿守卫。
@@ -27137,6 +27185,21 @@ mod tests {
         );
     }
 
+    /// F401 复核 F1:停止入口绕过 `stop_tunnel` = 联动 sshd 的隧道没有收尾任务,
+    /// sshd 永远停不掉。守护:`prod_src()` 已剥注释,`self.tunnels.stop(` 在生产代码里
+    /// 只出现一次,且就在 `fn stop_tunnel(` 里。
+    ///
+    /// 自证会变红:在 `stop_tunnel` 外任一入口换回 `self.tunnels.stop(id);`。
+    #[test]
+    fn every_tunnel_stop_goes_through_the_retire_funnel() {
+        let src = strip_comments(prod_src());
+        let hits = src.matches("self.tunnels.stop(").count();
+        let inside = body_of(&src, "fn stop_tunnel(")
+            .matches("self.tunnels.stop(")
+            .count();
+        assert_eq!((hits, inside), (1, 1), "有停止入口绕过了 stop_tunnel");
+    }
+
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),
     /// 紧跟着都要重发状态文件 —— 否则别的窗口看到的是一份过期的表,而本机一切正常、
     /// 零报错。
@@ -27152,8 +27215,10 @@ mod tests {
         let mut checked = 0;
         for (i, l) in lines.iter().enumerate() {
             let t = l.trim();
+            // F401:停止一律走 `stop_tunnel` 漏斗(`every_tunnel_stop_goes_through_the_retire_funnel`
+            // 钉着),漏斗体内那一处 `self.tunnels.stop(` 不算 —— 重发归调用点。
             let mutates = t.contains("self.tunnels.insert(")
-                || t.contains("self.tunnels.stop(")
+                || t.contains("self.stop_tunnel(")
                 || t.contains("self.tunnels.set_state(");
             if !mutates {
                 continue;
