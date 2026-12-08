@@ -183,6 +183,17 @@ impl WinLinks {
         }
     }
 
+    /// (已开启数, 开启中数),给状态栏用。
+    #[cfg_attr(not(test), allow(dead_code))] // C3 接入
+    pub fn counts(&self) -> (usize, usize) {
+        let open = self
+            .links
+            .values()
+            .filter(|l| l.phase == Phase::Open)
+            .count();
+        (open, self.links.len() - open)
+    }
+
     pub fn phase(&self, node: &str) -> Option<Phase> {
         self.links.get(node).map(|l| l.phase)
     }
@@ -428,6 +439,58 @@ pub fn conflict_verdict(
             }
         }
         _ => Conflict::None,
+    }
+}
+
+/// 「Windows 连接」菜单项的形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinMenu {
+    Hidden,
+    Start,
+    StartDisabled(&'static str),
+    Cancel,
+    Close,
+}
+
+/// 标签/窗格上的标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WinMark {
+    #[default]
+    None,
+    Opening,
+    Open,
+}
+
+/// 菜单形态判定:平台不支持压过一切,其次是该节点已有的 phase,最后才看能不能开始。
+#[cfg_attr(not(test), allow(dead_code))] // C3 接入
+pub fn menu_state(
+    supported: bool,
+    connected: bool,
+    has_session: bool,
+    has_node: bool,
+    phase: Option<Phase>,
+) -> WinMenu {
+    if !supported {
+        return WinMenu::Hidden;
+    }
+    match phase {
+        Some(Phase::Opening) => WinMenu::Cancel,
+        Some(Phase::Open) => WinMenu::Close,
+        None if !connected => WinMenu::StartDisabled("这块窗格还没连上"),
+        None if !has_session => WinMenu::StartDisabled("请先把这个连接保存为会话"),
+        None if !has_node => WinMenu::StartDisabled("这个连接缺少拨号参数"),
+        None => WinMenu::Start,
+    }
+}
+
+/// 状态栏格子文字;没有连接时不显示。
+#[cfg_attr(not(test), allow(dead_code))] // C3 接入
+pub fn status_cell_text(open: usize, opening: usize) -> Option<String> {
+    match (open, opening) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("Windows 连接 {n}")),
+        (0, m) => Some(format!("Windows 连接 开启中 {m}")),
+        (n, m) => Some(format!("Windows 连接 {n}(另 {m} 开启中)")),
     }
 }
 
@@ -924,5 +987,54 @@ mod tests {
         }
         assert!(!s.chars().any(|c| c.is_ascii_digit()), "不得含端口号");
         assert!(!s.contains('@'), "不得含用户名@主机");
+    }
+
+    #[test]
+    fn menu_state_branches() {
+        use Phase::*;
+        let m = menu_state;
+        assert_eq!(m(false, true, true, true, None), WinMenu::Hidden);
+        assert_eq!(m(false, true, true, true, Some(Open)), WinMenu::Hidden);
+        assert_eq!(
+            m(false, false, false, false, Some(Opening)),
+            WinMenu::Hidden
+        );
+        assert_eq!(m(true, false, true, true, Some(Opening)), WinMenu::Cancel);
+        assert_eq!(m(true, false, false, false, Some(Open)), WinMenu::Close);
+        assert!(
+            matches!(m(true, false, true, true, None), WinMenu::StartDisabled(s) if s.contains("没连上"))
+        );
+        assert!(
+            matches!(m(true, true, false, true, None), WinMenu::StartDisabled(s) if s.contains("保存"))
+        );
+        assert!(
+            matches!(m(true, true, true, false, None), WinMenu::StartDisabled(s) if s.contains("拨号"))
+        );
+        assert_eq!(m(true, true, true, true, None), WinMenu::Start);
+    }
+
+    #[test]
+    fn status_cell_text_forms() {
+        assert_eq!(status_cell_text(0, 0), None);
+        assert_eq!(status_cell_text(2, 0).as_deref(), Some("Windows 连接 2"));
+        assert_eq!(
+            status_cell_text(0, 1).as_deref(),
+            Some("Windows 连接 开启中 1")
+        );
+        assert_eq!(
+            status_cell_text(2, 1).as_deref(),
+            Some("Windows 连接 2(另 1 开启中)")
+        );
+    }
+
+    #[test]
+    fn counts_split_open_and_opening() {
+        let mut l = WinLinks::default();
+        assert_eq!(l.counts(), (0, 0));
+        l.begin("a@h:22", [1]).unwrap();
+        l.begin("b@h:22", [2]).unwrap();
+        assert_eq!(l.counts(), (0, 2));
+        l.set_open("a@h:22", 1000);
+        assert_eq!(l.counts(), (1, 1));
     }
 }
