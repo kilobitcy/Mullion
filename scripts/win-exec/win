@@ -8,15 +8,25 @@
 #   win windows                     列出有主窗口的进程:PID  名称  x,y,宽x高  标题
 #   win launch <exe> [参数串] [目录] 在用户桌面上起程序,返回 PID(不受断连清理)
 #   win close <PID>                 给主窗口发关闭消息(不强杀)
+#   win get <远端路径> [本地]       从 Windows 拷文件到本机(本地缺省 .)
+#   win put <本地> [远端路径]       把本机文件拷到 Windows(远端缺省 . 即用户目录)
 #   win install                     把 MullionWin.dll / desktop.ps1 装到 %LOCALAPPDATA%\mullion-win
+#
+# ssh 配置文件:WIN_SSH_CONFIG 环境变量 > ~/.ssh/mullion-win.config(存在才用) > 不带 -F。
+# get/put 的路径参数不得以 - 开头(防被 scp 当成选项)。
 #
 # 退出码:脚本里最后一个原生命令的退出码;脚本抛出终止错误时为 1。PowerShell 的**非终止**错误
 # (如 Get-Item 找不到路径)只写 stderr、不影响退出码,要它算失败就加 -ErrorAction Stop。
 # run 里起的进程(含 Start-Process)活不过命令结束 —— Windows sshd 自己会清(实测),要常驻用 launch。
 set -euo pipefail
 HOST=${WIN_HOST:-win}
-# WIN_SSH_CONFIG:改用指定的 ssh 配置文件(测试用,免得动 ~/.ssh/config)
-F=(); [ -n "${WIN_SSH_CONFIG:-}" ] && F=(-F "$WIN_SSH_CONFIG")
+# 配置文件解析顺序见头注释;用 if/elif 而非 `[ ] && F=(...)`,后者不成立时在 set -e 下返回非零
+F=()
+if [ -n "${WIN_SSH_CONFIG:-}" ]; then
+  F=(-F "$WIN_SSH_CONFIG")
+elif [ -f "${HOME:-}/.ssh/mullion-win.config" ]; then
+  F=(-F "$HOME/.ssh/mullion-win.config")
+fi
 # 强制不复用连接:复用时远端 sshd 会话进程跟着连接活,命令被中断后看门狗收不到信号,
 # 进程树会留在 Windows 上(实测)。代价是每条命令一次完整握手。
 F+=(-o ControlPath=none)
@@ -71,7 +81,11 @@ PS
 # PowerShell 单引号字符串字面量
 psq() { printf "'%s'" "${1//\'/\'\'}"; }
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+# 头注释到第一个非 # 行为止,行数随注释增减
+usage() { sed -n '2,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+# 路径参数不得以 - 开头:否则 scp 会当成选项
+nodash() { case "$1" in -*) echo "win: 路径参数不能以 - 开头: $1" >&2; exit 2 ;; esac; }
 
 case "${1:-}" in
   run)
@@ -87,6 +101,14 @@ case "${1:-}" in
   close)
     [ -n "${2:-}" ] || usage
     desktop "@{op='close';pid=${2//[^0-9]/}}" text ;;
+  get)
+    [ -n "${2:-}" ] || usage
+    nodash "$2"; nodash "${3:-.}"
+    scp "${F[@]}" -q -- "$HOST:$2" "${3:-.}" ;;
+  put)
+    [ -n "${2:-}" ] || usage
+    nodash "$2"; nodash "${3:-.}"
+    scp "${F[@]}" -q -- "$2" "$HOST:${3:-.}" ;;
   install)
     scp "${F[@]}" -q "$HERE/MullionWin.cs" "$HERE/desktop.ps1" "$HOST:"
     ssh "${F[@]}" "$HOST" "$prelude"'$ErrorActionPreference="Stop";New-Item -ItemType Directory -Force $mw | Out-Null;Move-Item -Force (Join-Path $HOME "desktop.ps1") $mw;$cs=Join-Path $HOME "MullionWin.cs";Add-Type -TypeDefinition (Get-Content $cs -Raw -Encoding UTF8) -ReferencedAssemblies System.Drawing -OutputAssembly (Join-Path $mw "MullionWin.dll") -OutputType Library;Remove-Item $cs;Get-ChildItem $mw | ForEach-Object { "$($_.Name) $($_.Length)" }' ;;
