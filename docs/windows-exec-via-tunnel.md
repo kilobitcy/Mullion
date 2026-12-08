@@ -31,14 +31,16 @@ win/ssh ─► 127.0.0.1:2222 ══Mullion -R══► 127.0.0.1:22 sshd(Sessio
   联动 sshd 的隧道不能勾自动启动(两者互斥)。
 - 节点拿到的是**管理员令牌**(实测 High Mandatory Level),不是受限令牌。隧道断线自动重连时,sshd 权限会自动恢复。
 
-## 一键开启(F402,首选路径;开发中)
+## 一键开启(F402,首选路径;待实机验收)
+
+**怎么开(仅 Windows 版 Mullion)**:在已连上且已保存为会话的 pane 的**标题条**上点右键(终端区右键仍是粘贴)→「开启 Windows 连接」→ 首次对该节点弹确认框(回车 = 取消,只能鼠标点「我了解风险,开启」;确认按节点记在本机,不进迁移包/云备份)→ 首次再过一次 UAC → 成功后标题条出现图标、状态栏显示计数,底部卡片可「复制文字」(加进节点的 CLAUDE.md)。关闭/取消同在该右键菜单。窗格断线或 Mullion 退出即断开,不自动恢复。
 
 在 Mullion 里对 pane 右键「开启 Windows 连接」即可,下面「装配」一节的手工步骤降为备选。涉及脚本的变化(C1 已落地、C2/C3 接线后生效):
 
 - `win-setup.ps1` 新增 `-NodeTag`(公钥标记 `mullion-win:<NodeTag>`,每节点一行互不覆盖)、`-GrantSid`(SDDL 授给 Mullion 运行账户,提权身份不符则拒绝)、`-AuthorizeOnly`(只登记公钥,要求 sshd 已装)。一键路径由 Mullion 经 `-EncodedCommand` 提权运行,脚本不落盘;手工 `-File -PubKey ...` 旧用法仍可用。
 - `win-teardown.ps1` 删除所有 `mullion-win` / `mullion-win:<tag>` 标记的公钥。
 - 节点侧 `win` 默认读 `~/.ssh/mullion-win.config`(`WIN_SSH_CONFIG` 可覆盖),新增 `win get <远端> [本地]` / `win put <本地> [远端]`,取代裸 `scp win:`。
-- C2(开启流程编排)已落地:`win_open` 状态机 + `win_host`(提权 `ShellExecuteExW runas`、现编辅助件)+ `win_run`(节点 exec)+ App 接线;**尚无 UI 入口(C3)**。无会话记录的连接(CLI 直连/快速连接)暂不支持;Windows 用户名限 ASCII;提权已发出后取消只是停止等待,装配可能仍在后台完成。
+- C2(开启流程编排)已落地:`win_open` 状态机 + `win_host`(提权 `ShellExecuteExW runas`、现编辅助件)+ `win_run`(节点 exec)+ App 接线;UI 入口见上(C3)。无会话记录的连接(CLI 直连/快速连接)暂不支持;Windows 用户名限 ASCII;提权已发出后取消只是停止等待,装配可能仍在后台完成。
 - 以上 PowerShell 与 Windows 侧 Rust 改动未经解析器/实机验证,见 Release 人工验收清单。
 
 ## 装配(一次性)
