@@ -212,6 +212,14 @@ pub enum UserEvent {
     HostSshdRelease {
         token: crate::host_sshd::Token,
     },
+    /// F402-C2:开启 Windows 连接的某一步 IO 做完了(结果已装成 `Ev`)。
+    /// `run` 是发起那次开启的流水号:与 `App::win_open` 表里该节点的不等就丢
+    /// (取消后重开,旧流程的迟到回调不得喂给新流程)。
+    WinOpen {
+        node: String,
+        run: u64,
+        ev: crate::win_open::Ev,
+    },
     /// F50/D6:侧栏的 sftp channel 开好了(或者没开成)——蹭会话已建立的连接
     /// (`SftpClient::open` 签名里没有网络参数),登录目录已 `canonicalize(".")`
     /// 过。`generation` 是 S1 路由键:按它找属主标签,不用活动标签接
@@ -2481,6 +2489,21 @@ struct Active {
     last_frame_fp: Option<crate::frame_fp::FrameFp>,
 }
 
+/// F402-C2:一次进行中的「开启 Windows 连接」。
+struct OpenRun {
+    /// 流水号,过期判据(见 `UserEvent::WinOpen`)。
+    run: u64,
+    flow: crate::win_open::Flow,
+    /// 隐藏隧道按会话拨号。
+    session_id: SessionId,
+    /// 节点那条连接(节点侧 exec 用)。
+    conn: Arc<SshConnection>,
+    /// `Ev::NodeKey(Ok)` 回流时存下,`EnsureWindows` 登记到 Windows 用。
+    node_pubkey: Option<String>,
+    /// `win_link::node_tag(节点键)`。
+    tag: String,
+}
+
 pub struct App {
     _runtime: Runtime,
     /// F36:一列标签。**空 = launcher 态**(无终端可画);非空 = 终端态。
@@ -2815,6 +2838,11 @@ pub struct App {
     /// F402:各节点的 Windows 连接(隐藏隧道 + 已连接 pane 集合)。只决定「该不该停」,
     /// 停一律走 `win_link_stop` → `stop_tunnel`。
     win_links: crate::win_link::WinLinks,
+    /// F402-C2:进行中的「开启 Windows 连接」,按节点键。流程结束(成功/中止)即移除;
+    /// 关闭漏斗 `win_link_stop` 也会收掉它。
+    win_open: std::collections::BTreeMap<String, OpenRun>,
+    /// F402-C2:开启流水号,每次 `start_win_open` 单调 +1。
+    win_open_seq: u64,
     /// 运行中的远程转发里,本机目标此刻连不上的那些(隧道行改黄并写明)。
     tunnel_target_faults: crate::tunnels::TargetFaults,
     /// F6/设计 D23:用户想把键盘焦点放在哪一侧(终端 / 文件面板)。**只是意愿,
@@ -3599,6 +3627,8 @@ impl App {
             launcher_history: None,
             tunnels: Default::default(),
             win_links: Default::default(),
+            win_open: Default::default(),
+            win_open_seq: 0,
             tunnel_target_faults: Default::default(),
             focus: shell::input_route::Focus::default(),
             // F56:默认 4 条并发。可配 UI 是 D2-c 的欠账,先按设计定的默认值走。
@@ -13829,7 +13859,6 @@ impl App {
     /// 回收停 sshd。闸输入见 `host_sshd::host_sshd_gate_inputs`(隐藏隧道不按自动拒,
     /// 同意来自 F402 自己的确认框)。`Auto` = 只信已知主机,不弹 TOFU(节点已连过)。
     /// 断即终止(`end_on_disconnect`):断了报 `Failed`,不重拨、重连后不恢复。
-    #[allow(dead_code)] // C 阶段接入(开启流程第 6 步)
     fn win_link_open_tunnel(
         &mut self,
         node: &str,
@@ -13860,10 +13889,204 @@ impl App {
     }
 
     /// F402:**唯一**的「关 Windows 连接」漏斗:停隧道(经 `stop_tunnel`)+ 移除链接 + 发布。
+    ///
+    /// F402-C2:顺带收掉该节点在途的开启流程 —— 开启中 pane 全部离开 / 对账收回时,
+    /// 流程不能挂着等永远不来的隧道事件(表项还攥着节点连接的 `Arc`)。正常的
+    /// 成功/中止在调这里之前已经自己移除了表项,所以只有「被外部收回」才出声。
     fn win_link_stop(&mut self, node: &str) {
         self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));
         self.win_links.stopped(node);
+        if self.win_open.remove(node).is_some() {
+            self.ui
+                .set_error("开启 Windows 连接已中止:这个节点已没有连着的窗格".to_string());
+        }
         self.publish_tunnel_state(false);
+    }
+
+    /// F402-C2:开启节点的 Windows 连接(**调用方已确认**;确认框属 C3)。
+    ///
+    /// 节点键取 pane 所挂连接的最终一跳;无会话记录的连接(CLI 直连 / 快速连接)
+    /// 不支持 —— 隐藏隧道要按 `session_id` 拨号。之后全程后台跑,结论经
+    /// `UserEvent::WinOpen` 回流到 `drive_win_open`。
+    #[allow(dead_code)] // C3 接入
+    fn start_win_open(&mut self, generation: u64, pane: PaneId) -> Result<(), String> {
+        let (node, session_id, conn) = {
+            let host = self
+                .tabs
+                .by_generation(generation)
+                .and_then(|t| t.content.as_terminal())
+                .and_then(|t| t.ws.pane(pane).and_then(|p| t.ws.hosts.get(p.host_ix)))
+                .ok_or("找不到这个窗格的连接")?;
+            let session_id = host.session_id.ok_or("请先把这个连接保存为会话")?;
+            let node = host_node_key(host).ok_or("这个连接缺少拨号参数,无法确定节点")?;
+            (node, session_id, host.handle.clone())
+        };
+        let connected = connected_win_panes_of(&self.tabs, &node);
+        self.win_links
+            .begin(&node, connected)
+            .map_err(|e| match e {
+                crate::win_link::BeginError::AlreadyThere => "这个节点已经开着(或正在开启)",
+                crate::win_link::BeginError::NoPane => "没有已连接的窗格",
+            })?;
+        let hidden = mullion_store::TunnelId::hidden_for(&node);
+        let other_instance_open = crate::shell::store::config_dir().is_some_and(|dir| {
+            mullion_store::read_other_tunnels(&dir, &self.instance_id, mullion_store::now_secs())
+                .iter()
+                .any(|o| o.tunnel == hidden && o.state != mullion_store::RemoteTunnelState::Failed)
+        });
+        self.win_open_seq += 1;
+        let (flow, act) = crate::win_open::Flow::start(crate::win_open::Ctx {
+            other_instance_open,
+        });
+        self.win_open.insert(
+            node.clone(),
+            OpenRun {
+                run: self.win_open_seq,
+                flow,
+                session_id,
+                conn,
+                node_pubkey: None,
+                tag: crate::win_link::node_tag(&node),
+            },
+        );
+        self.ui
+            .set_toast(crate::ui::toast::Kind::Busy, "正在开启 Windows 连接…");
+        self.drive_win_open(&node, act);
+        Ok(())
+    }
+
+    /// F402-C2:取消开启。提权已发出时只能「停止等待」—— `win_host::ensure` 阻塞在
+    /// 线程里无法中断,它跑完回来时流水号已失配被丢(装配可能仍在后台完成)。
+    #[allow(dead_code)] // C3 接入
+    fn cancel_win_open(&mut self, node: &str) {
+        self.feed_win_open(node, crate::win_open::Ev::Cancel);
+    }
+
+    /// F402-C2:`UserEvent::WinOpen` 回流。流水号不符 = 旧流程的迟到回调,丢。
+    fn on_win_open_event(&mut self, node: String, run: u64, ev: crate::win_open::Ev) {
+        if self.win_open.get(&node).map(|r| r.run) != Some(run) {
+            log::debug!(target: "mullion", "F402:丢弃过期的开启事件 {node} #{run}");
+            return;
+        }
+        self.feed_win_open(&node, ev);
+    }
+
+    /// F402-C2:把一个事件喂给该节点的开启流程,并执行它产出的动作。
+    fn feed_win_open(&mut self, node: &str, ev: crate::win_open::Ev) {
+        let Some(r) = self.win_open.get_mut(node) else {
+            return;
+        };
+        if let crate::win_open::Ev::NodeKey(Ok(k)) = &ev {
+            r.node_pubkey = Some(k.clone());
+        }
+        let act = r.flow.on(ev);
+        self.drive_win_open(node, act);
+        mark_ui_dirty!(self.ui_dirty);
+        self.request_ui_redraw();
+    }
+
+    /// F402-C2:执行状态机产出的动作。**所有 IO 都在 `_runtime` 上**(阻塞的
+    /// `win_host` 进 `spawn_blocking`,async 的 `win_run` 进 `spawn`),结果经 proxy 以
+    /// `UserEvent::WinOpen` 回流 —— 事件循环全程不阻塞(T3/T7)。自检间隔的 sleep 也在
+    /// 任务里。T11:自检计时由状态机从「隧道 Running + 节点装配完成」起算,这里不另起表。
+    fn drive_win_open(&mut self, node: &str, act: crate::win_open::Act) {
+        use crate::win_open::{Act, Ev};
+        let mut act = act;
+        loop {
+            let Some(r) = self.win_open.get(node) else {
+                return;
+            };
+            let (run, session_id, conn, tag) = (r.run, r.session_id, r.conn.clone(), r.tag.clone());
+            let node_pubkey = r.node_pubkey.clone().unwrap_or_default();
+            let proxy = self.proxy.clone();
+            let owner = node.to_string();
+            let send = move |ev: Ev| {
+                let _ = proxy.send_event(UserEvent::WinOpen {
+                    node: owner,
+                    run,
+                    ev,
+                });
+            };
+            match act {
+                Act::Idle => {}
+                Act::GenNodeKey => {
+                    self._runtime.spawn(async move {
+                        send(Ev::NodeKey(crate::win_run::gen_node_key(&conn).await));
+                    });
+                }
+                Act::ProbeWindows => {
+                    self._runtime.spawn_blocking(move || {
+                        send(Ev::Probed(crate::win_host::probe(&tag)));
+                    });
+                }
+                Act::EnsureWindows { mode } => {
+                    self._runtime.spawn_blocking(move || {
+                        send(Ev::WindowsReady(crate::win_host::ensure(
+                            mode,
+                            &node_pubkey,
+                            &tag,
+                        )));
+                    });
+                }
+                Act::CheckNode => {
+                    self._runtime.spawn(async move {
+                        send(Ev::NodeCfg(crate::win_run::read_node_cfg(&conn).await));
+                    });
+                }
+                Act::PrepareHelpers => {
+                    self._runtime.spawn_blocking(move || {
+                        send(Ev::HelpersReady(crate::win_host::prepare_helpers()));
+                    });
+                }
+                Act::OpenTunnel { port } => {
+                    self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));
+                    self.publish_tunnel_state(false);
+                    if let Err(e) = self.win_link_open_tunnel(node, session_id, port) {
+                        let Some(r) = self.win_open.get_mut(node) else {
+                            return;
+                        };
+                        act = r.flow.on(crate::win_open::Ev::TunnelFailed(e));
+                        continue;
+                    }
+                }
+                Act::InstallNode {
+                    port,
+                    win_user,
+                    host_pub,
+                } => {
+                    self._runtime.spawn(async move {
+                        let n = crate::win_node::NodeInstall {
+                            port,
+                            win_user: &win_user,
+                            host_pub: &host_pub,
+                            win_tool: crate::win_assets::WIN_TOOL,
+                        };
+                        send(Ev::NodeInstalled(crate::win_run::install(&conn, &n).await));
+                    });
+                }
+                Act::SelfCheck { port: _, delay_ms } => {
+                    self._runtime.spawn(async move {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        send(Ev::SelfChecked(crate::win_run::selfcheck(&conn).await));
+                    });
+                }
+                Act::Succeed { port } => {
+                    self.win_open.remove(node);
+                    self.win_links.set_open(node, port);
+                    self.ui
+                        .set_toast(crate::ui::toast::Kind::Ok, "Windows 连接已开启");
+                    self.publish_tunnel_state(false);
+                }
+                Act::Abort { reason } => {
+                    self.win_open.remove(node);
+                    self.win_link_stop(node);
+                    self.ui.set_error(format!("开启 Windows 连接失败:{reason}"));
+                }
+            }
+            return;
+        }
     }
 
     /// F402:这些 pane 离开了「已连接」(关闭 / 进重连或断开 / 换节点 / 所在标签关闭)。
@@ -14436,6 +14659,30 @@ impl App {
         };
         self.tunnel_target_faults.on_state(id, &state);
         self.publish_tunnel_state(false);
+        // F402-C2:开启中的隐藏隧道归开启流程管:Running/Failed 转成事件喂状态机
+        // (端口被拒要顺延,不是断开),其余状态忽略。**不走**下面的「已断开」与
+        // `tunnel_failed` —— 失败时由流程 Abort 经漏斗统一收。
+        let opening = self
+            .win_links
+            .node_of(id)
+            .filter(|n| self.win_links.phase(n) == Some(crate::win_link::Phase::Opening));
+        if let Some(node) = opening {
+            let ev = match state {
+                mullion_ssh::tunnel::TunnelState::Running => {
+                    Some(crate::win_open::Ev::TunnelRunning)
+                }
+                mullion_ssh::tunnel::TunnelState::Failed(msg) => {
+                    Some(crate::win_open::Ev::TunnelFailed(msg))
+                }
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                self.feed_win_open(&node, ev);
+            }
+            mark_ui_dirty!(self.ui_dirty);
+            self.request_ui_redraw();
+            return;
+        }
         // F402:隐藏隧道(Windows 连接)断即终止 —— 收尾、移除链接、报「已断开」。
         // **不走**下面的常规失败 toast:隐藏隧道在隧道列表里没有行,那条文案指不到任何东西。
         if id.is_hidden() {
@@ -15091,6 +15338,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::TunnelState { id, state } => self.accept_tunnel_state(id, state),
             UserEvent::HostSshdRelease { token } => self.on_host_sshd_release(token),
+            UserEvent::WinOpen { node, run, ev } => self.on_win_open_event(node, run, ev),
             UserEvent::TunnelTarget { id, fault } => {
                 let tunnels = &self.tunnels;
                 if self
@@ -19320,6 +19568,33 @@ fn pane_is_connected(p: &PaneState) -> bool {
     p.status == crate::shell::workspace::PaneStatus::Live && !p.host_pending
 }
 
+/// F402-C2:这条连接的节点键 —— 取拨号参数的**最终一跳**(`cfg` 的 user/host/port;
+/// `hops` 是跳板,不参与)。`cfg == None` 时无法确定节点。
+fn host_node_key(h: &crate::shell::workspace::HostConn) -> Option<String> {
+    h.cfg
+        .as_ref()
+        .map(|c| crate::win_link::node_key(&c.user, &c.host, c.port))
+}
+
+/// F402-C2:此刻连在节点 `node` 上的「已连接」pane 的键。口径同 `connected_win_panes`,
+/// 再按 pane 所挂连接的节点键过滤。
+fn connected_win_panes_of(tabs: &Tabs<TabContent>, node: &str) -> std::collections::BTreeSet<u64> {
+    tabs.iter()
+        .filter_map(|t| t.content.as_terminal())
+        .flat_map(|t| {
+            let g = t.ws.generation();
+            let ws = &t.ws;
+            ws.panes()
+                .iter()
+                .filter(move |p| {
+                    pane_is_connected(p)
+                        && ws.hosts.get(p.host_ix).and_then(host_node_key).as_deref() == Some(node)
+                })
+                .map(move |p| crate::win_link::pane_key(g, p.id.0))
+        })
+        .collect()
+}
+
 /// F337:逐标签结算待办。`viewer` = 窗口有焦点 **且** 是活动标签 → 该标签的焦点 pane。
 /// 返回各标签结论的并。
 fn settle_attention_of(
@@ -19563,6 +19838,7 @@ fn user_event_marks_dirty(e: &UserEvent) -> bool {
         | TunnelState { .. }
         | TunnelTarget { .. }
         | HostSshdRelease { .. }
+        | WinOpen { .. }
         | SftpOpened { .. }
         | SftpListed { .. }
         | RevealStat { .. }
@@ -27942,6 +28218,206 @@ mod tests {
         assert!(rec.contains("self.win_links.reconcile(&running)"));
         assert!(rec.contains("Some(node) => self.win_link_stop(&node),"));
         assert!(rec.contains("None => self.stop_tunnel(*id),"));
+    }
+
+    /// F402-C2 守护 1:开启流程的回流事件按流水号过滤 —— 取消后重开,旧流程的迟到回调
+    /// (提权线程跑完、exec 回来)不得喂给新流程。判据在喂状态机**之前**,不符即返回。
+    ///
+    /// 自证会变红:删掉 `on_win_open_event` 里的流水号比对;或把比对挪到 `feed_win_open` 之后;
+    /// 或分发臂不再经 `on_win_open_event`(直接喂)。
+    #[test]
+    fn win_open_events_are_dropped_unless_their_run_is_current() {
+        let src = strip_comments(prod_src());
+        assert!(
+            src.contains(
+                "UserEvent::WinOpen { node, run, ev } => self.on_win_open_event(node, run, ev),"
+            ),
+            "WinOpen 事件没经流水号过滤就分发了"
+        );
+        let body = body_of(&src, "fn on_win_open_event(");
+        let check = body
+            .find(".map(|r| r.run) != Some(run)")
+            .expect("没比对流水号");
+        let ret = body[check..]
+            .find("return;")
+            .map(|i| check + i)
+            .expect("不符没返回");
+        let feed = body
+            .find("self.feed_win_open(&node, ev);")
+            .expect("没喂状态机");
+        assert!(check < ret && ret < feed, "先喂了状态机才比流水号");
+        assert_eq!(body.matches("feed_win_open(").count(), 1);
+    }
+
+    /// F402-C2 守护 2:开启中(`Phase::Opening`)的隐藏隧道状态归开启流程:`Running`/`Failed`
+    /// 转成 `Ev`,然后 `return` —— 不走「Windows 连接已断开」与 `tunnel_failed`
+    /// (端口被拒是要顺延的,不是断开)。分流必须在 `set_state` 之后(运行表里没有的
+    /// 旧消息先被滤掉)、在隐藏分支的 `tunnel_failed(` 之前。
+    ///
+    /// 自证会变红:删掉分流里的 `return;`;把分流挪到隐藏分支之后;不再判 `Phase::Opening`;
+    /// 或丢掉 `Failed` → `Ev::TunnelFailed` 的转换。
+    #[test]
+    fn opening_tunnel_states_are_routed_to_the_flow_not_the_disconnect_path() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn accept_tunnel_state(");
+        let set = body.find("self.tunnels.set_state(").expect("锚点变了");
+        let opening = body
+            .find("Some(crate::win_link::Phase::Opening)")
+            .expect("没按 Opening 分流");
+        let failed = body.find("tunnel_failed(").expect("锚点变了");
+        assert!(set < opening && opening < failed, "分流位置不对");
+        let branch = body_of(&body[opening..], "if let Some(node) = opening");
+        let flat: String = branch.split_whitespace().collect();
+        assert!(
+            flat.contains("TunnelState::Running=>{Some(crate::win_open::Ev::TunnelRunning)}"),
+            "Running 没转成 TunnelRunning"
+        );
+        assert!(
+            flat.contains(
+                "TunnelState::Failed(msg)=>{Some(crate::win_open::Ev::TunnelFailed(msg))}"
+            ),
+            "Failed 没转成 TunnelFailed"
+        );
+        assert!(branch.contains("self.feed_win_open(&node, ev);"));
+        assert!(
+            !branch.contains("tunnel_failed(") && !branch.contains("set_toast"),
+            "开启中的失败走了断开路径"
+        );
+        assert!(
+            branch.trim_end_matches('}').trim_end().ends_with("return;"),
+            "分流之后还会落到断开路径"
+        );
+    }
+
+    /// F402-C2 守护 3:开启流程的 IO 一律不在事件循环上跑(T3/T7)—— `drive_win_open`
+    /// 里每个调 `win_host::`(阻塞:UAC 最长 10 分钟)的臂都先 `spawn_blocking`,每个调
+    /// `win_run::`(async exec)的臂都先 `_runtime.spawn(async move`;`win_host::` 出现次数
+    /// 与 `spawn_blocking(` 次数相等(不允许有一处在 spawn 外)。
+    ///
+    /// 自证会变红:把任一处 `crate::win_host::probe(&tag)` 挪到 `spawn_blocking` 之前算好再传进去;
+    /// 或把某个 `win_run::` 调用改成在臂里 `block_on`。
+    #[test]
+    fn no_win_open_io_runs_on_the_event_loop() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn drive_win_open(");
+        let starts: Vec<usize> = body.match_indices("Act::").map(|(i, _)| i).collect();
+        assert!(starts.len() >= 10, "drive_win_open 的 Act 分发臂不全");
+        let mut host_arms = 0;
+        let mut run_arms = 0;
+        for (k, &s) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(body.len());
+            let arm = &body[s..end];
+            if let Some(call) = arm.find("crate::win_host::") {
+                host_arms += 1;
+                let sp = arm
+                    .find(".spawn_blocking(move ||")
+                    .unwrap_or_else(|| panic!("win_host 调用不在 spawn_blocking 里:{arm}"));
+                assert!(sp < call, "win_host 调用在 spawn_blocking 之前:{arm}");
+            }
+            if let Some(call) = arm.find("crate::win_run::") {
+                run_arms += 1;
+                let sp = arm
+                    .find("self._runtime.spawn(async move")
+                    .unwrap_or_else(|| panic!("win_run 调用不在 spawn 里:{arm}"));
+                assert!(sp < call, "win_run 调用在 spawn 之前:{arm}");
+            }
+        }
+        assert_eq!(host_arms, 3, "probe/ensure/prepare_helpers 三处");
+        assert_eq!(
+            run_arms, 4,
+            "gen_node_key/read_node_cfg/install/selfcheck 四处"
+        );
+        assert_eq!(
+            body.matches("crate::win_host::").count(),
+            body.matches(".spawn_blocking(").count()
+        );
+        assert!(!body.contains("block_on("), "事件循环上等异步结果");
+        assert!(
+            !body.contains("std::thread::sleep"),
+            "自检间隔睡在事件循环上"
+        );
+    }
+
+    /// F402-C2 守护 4:起隐藏隧道前先清掉上一个(端口被拒后留在运行表里的 `Failed` 行)——
+    /// 否则 `start_tunnel_with` 撞上同 id 的旧行。同步失败按 `TunnelFailed` 回灌给状态机
+    /// (端口顺延/中止由它判),用循环而非递归。
+    ///
+    /// 自证会变红:把 `stop_tunnel(` 挪到 `win_link_open_tunnel(` 之后;删掉它;
+    /// 或同步 Err 不再回灌。
+    #[test]
+    fn open_tunnel_clears_the_previous_runtime_row_first() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn drive_win_open(");
+        let arm = arm_of(body, "Act::OpenTunnel { port }");
+        let stop = arm
+            .find("self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));")
+            .expect("没先清旧行");
+        let open = arm
+            .find("self.win_link_open_tunnel(node, session_id, port)")
+            .expect("没起隧道");
+        assert!(stop < open, "先起隧道才清旧行");
+        let refeed = arm
+            .find("r.flow.on(crate::win_open::Ev::TunnelFailed(e))")
+            .expect("同步失败没回灌状态机");
+        assert!(open < refeed);
+        assert!(arm.contains("continue;"), "回灌后没继续执行下一个动作");
+        assert!(body.contains("loop {"));
+        assert!(!body.contains("self.drive_win_open("), "drive 递归调用自己");
+    }
+
+    /// F402-C2 守护 5:中止一律走唯一的关闭漏斗 `win_link_stop`(停隧道 + 移除链接 + 发布);
+    /// 开启流程的任何代码都不直接 `win_links.stopped(`。漏斗同时收掉在途的开启流程
+    /// (pane 在开启中离开时,流程不再挂着等永远不来的事件)。
+    ///
+    /// 自证会变红:`Act::Abort` 臂里删掉 `win_link_stop`;在开启流程里直接调
+    /// `self.win_links.stopped(`;或漏斗里删掉 `self.win_open.remove(node)`。
+    #[test]
+    fn abort_always_goes_through_the_single_stop_funnel() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn drive_win_open(");
+        let abort = arm_of(body, "Act::Abort { reason }");
+        assert!(abort.contains("self.win_link_stop(node);"), "中止没走漏斗");
+        assert!(abort.contains("set_error("), "中止没告诉用户原因");
+        for f in [
+            "fn drive_win_open(",
+            "fn feed_win_open(",
+            "fn on_win_open_event(",
+            "fn start_win_open(",
+            "fn cancel_win_open(",
+        ] {
+            assert!(
+                !body_of(&src, f).contains("win_links.stopped("),
+                "{f} 绕过了漏斗"
+            );
+        }
+        assert_eq!(src.matches("win_links.stopped(").count(), 1);
+        let funnel = body_of(&src, "fn win_link_stop(");
+        assert!(
+            funnel.contains("self.win_open.remove(node)"),
+            "漏斗没收在途的开启流程"
+        );
+    }
+
+    /// F402-C2 守护 6:「该节点已连接的 pane」与「所有已连接的 pane」用**同一个**判据函数,
+    /// 条件不许复制第二份(两份迟早漂移:开启时认的集合与扫描时认的不一致 → 刚开就被收)。
+    ///
+    /// 自证会变红:在 `connected_win_panes_of` 里把 `pane_is_connected(p)` 换成内联的
+    /// `p.status == ..Live && !p.host_pending`;或 `pane_is_connected` 去掉 `!p.host_pending`。
+    #[test]
+    fn connected_panes_of_node_shares_the_connected_predicate() {
+        let src = strip_comments(prod_src());
+        let pred = body_of(&src, "fn pane_is_connected(");
+        assert!(pred.contains("PaneStatus::Live") && pred.contains("!p.host_pending"));
+        for f in ["fn connected_win_panes(", "fn connected_win_panes_of("] {
+            let b = body_of(&src, f);
+            assert!(b.contains("pane_is_connected(p)"), "{f} 没用共享判据");
+            assert!(
+                !b.contains("PaneStatus::Live") && !b.contains("host_pending"),
+                "{f} 复制了一份判据"
+            );
+        }
+        let start = body_of(&src, "fn start_win_open(");
+        assert!(start.contains("connected_win_panes_of(&self.tabs, &node)"));
     }
 
     /// F401 复核 R-3:收尾任务必须**先**等监管任务结束(本机侧 socket 已断)

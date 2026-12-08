@@ -94,7 +94,7 @@ pub async fn gen_node_key(conn: &Arc<SshConnection>) -> Result<String, String> {
 }
 
 /// 先读配置;有现有配置才对它记录的端口探听,无配置不发第二条。
-pub async fn read_node_cfg(conn: &Arc<SshConnection>, _port: u16) -> Result<NodeCfg, String> {
+pub async fn read_node_cfg(conn: &Arc<SshConnection>) -> Result<NodeCfg, String> {
     let out = exec_with_timeout(conn, read_cfg_command(), READ_CFG_TIMEOUT)
         .await
         .map_err(|e| e.to_string())?;
