@@ -288,7 +288,7 @@ impl Flow {
                     Act::OpenTunnel { port: self.port }
                 } else if port_denied(&msg) {
                     self.abort(format!(
-                        "端口 {}–{} 都被占用,没有可用的",
+                        "端口 {}~{} 都被占用,没有可用的",
                         self.ports[0],
                         self.ports[self.ports.len() - 1]
                     ))
