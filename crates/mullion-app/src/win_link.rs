@@ -105,6 +105,16 @@ pub fn classify_selfcheck(exit_code: i32, stdout: &str, stderr: &str) -> SelfChe
 /// pane 的稳定标识。由 F402-B 映射到 App 里真实的 pane 句柄,这里只当不透明数字。
 pub type PaneId = u64;
 
+/// F402-B:App 里 pane 的全局唯一键 = 高 32 位放所在 `Workspace` 的世代号、低 32 位放
+/// 世代内的 `layout::PaneId`。
+///
+/// 只用 pane id 会撞:每个新 `Workspace`(新连接/整标签重连)的 id 都从头计数;世代号
+/// 由 App 的 `next_ws_generation` 全局单调分配,世代内 id 由 `alloc_id` 单调分配、不复用,
+/// 两者合起来无碰撞。前提是世代号 < 2^32(每次连接才 +1,进程活不到那一天)。
+pub fn pane_key(generation: u64, pane: u32) -> PaneId {
+    (generation << 32) | u64::from(pane)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Opening,
@@ -199,6 +209,15 @@ impl WinLinks {
         } else {
             Leave::Held
         }
+    }
+
+    /// 所有 `(节点, pane)` 成员。App 按 pane 找它在哪些链接里(一块 pane 只连一台机器,
+    /// 但这里不依赖这一点:在几个就离开几个)。
+    pub fn members(&self) -> Vec<(String, PaneId)> {
+        self.links
+            .iter()
+            .flat_map(|(k, l)| l.panes.iter().map(move |p| (k.clone(), *p)))
+            .collect()
     }
 
     /// 调用方已经把这条隧道停了(或确认它已终止):移除链接。
@@ -433,5 +452,35 @@ mod tests {
             r, want,
             "空集合的链接与无主的隐藏隧道都要停;普通隧道不归这里管"
         );
+    }
+
+    #[test]
+    fn pane_keys_from_different_generations_never_collide() {
+        // 每个新 Workspace 的 pane id 都从头计数:同号 pane 在两代里必须是两个键
+        assert_ne!(pane_key(1, 2), pane_key(2, 2));
+        assert_ne!(pane_key(1, 2), pane_key(1, 3));
+        assert_eq!(pane_key(7, 5), pane_key(7, 5));
+        // 低 32 位装满也不会溢进世代那一半
+        assert_ne!(pane_key(1, u32::MAX), pane_key(2, 0));
+    }
+
+    #[test]
+    fn members_lists_every_pane_of_every_link_and_shrinks_as_panes_leave() {
+        let mut l = WinLinks::default();
+        l.begin("a@h:22", panes(&[1, 2])).unwrap();
+        l.begin("b@h:22", panes(&[3])).unwrap();
+        let mut m = l.members();
+        m.sort();
+        assert_eq!(
+            m,
+            vec![
+                ("a@h:22".to_string(), 1),
+                ("a@h:22".to_string(), 2),
+                ("b@h:22".to_string(), 3)
+            ]
+        );
+        l.pane_left("a@h:22", 1);
+        l.stopped("b@h:22");
+        assert_eq!(l.members(), vec![("a@h:22".to_string(), 2)]);
     }
 }
