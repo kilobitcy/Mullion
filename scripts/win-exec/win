@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# 节点侧:经 Mullion 的远程转发隧道,在 Windows 上执行命令 / 截屏 / 起 GUI。
+# 前提与装配见 docs/windows-exec-via-tunnel.md。ssh 目标默认 `win`(~/.ssh/config 里的 Host),
+# 可用 WIN_HOST 覆盖。
+#
+#   win run '<PowerShell>'          执行;不带参数则从 stdin 读脚本。断连即清整棵进程树
+#   win shot [PID] > a.png          截全部显示器,或只截某进程的主窗口(被挡住也行,最小化是黑图)
+#   win windows                     列出有主窗口的进程:PID  名称  x,y,宽x高  标题
+#   win launch <exe> [参数串] [目录] 在用户桌面上起程序,返回 PID(不受断连清理)
+#   win close <PID>                 给主窗口发关闭消息(不强杀)
+#   win install                     把 MullionWin.dll / desktop.ps1 装到 %LOCALAPPDATA%\mullion-win
+#
+# 退出码:脚本里最后一个原生命令的退出码;脚本抛出终止错误时为 1。PowerShell 的**非终止**错误
+# (如 Get-Item 找不到路径)只写 stderr、不影响退出码,要它算失败就加 -ErrorAction Stop。
+# run 里起的进程(含 Start-Process)活不过命令结束 —— Windows sshd 自己会清(实测),要常驻用 launch。
+set -euo pipefail
+HOST=${WIN_HOST:-win}
+# WIN_SSH_CONFIG:改用指定的 ssh 配置文件(测试用,免得动 ~/.ssh/config)
+F=(); [ -n "${WIN_SSH_CONFIG:-}" ] && F=(-F "$WIN_SSH_CONFIG")
+# 强制不复用连接:复用时远端 sshd 会话进程跟着连接活,命令被中断后看门狗收不到信号,
+# 进程树会留在 Windows 上(实测)。代价是每条命令一次完整握手。
+F+=(-o ControlPath=none)
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+
+b64() { base64 -w0; }
+
+# 交给 Windows 默认 shell(PowerShell)的单行前导。不走 .ps1:Win11 默认执行策略不让跑脚本文件,
+# 而命令行传入的代码不受它管。用户脚本以 UTF-8 base64 传,绕开 sshd→PowerShell 的引号重解析。
+prelude='$ProgressPreference="SilentlyContinue";[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$mw=Join-Path $env:LOCALAPPDATA "mullion-win";'
+guard='try{Add-Type -Path (Join-Path $mw "MullionWin.dll");$g=[MullionWin]::Guard()}catch{$g="$_"};if($g -notlike "guarded*"){[Console]::Error.WriteLine("win: watchdog off ($g); run: win install")};'
+body() { # body <b64>
+  printf '%s' "\$global:LASTEXITCODE=0;try{& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$1'))))}catch{[Console]::Error.WriteLine(\$_);exit 1};exit \$LASTEXITCODE"
+}
+
+run_ps() { # stdin = PowerShell 脚本
+  local s; s=$(b64)
+  ssh "${F[@]}" "$HOST" "$prelude$guard$(body "$s")"
+}
+
+# 桌面操作:写请求 → 起一次性交互式计划任务跑 desktop.ps1 → 在 Windows 侧等结果 → 一次往返带回
+desktop() { # desktop <请求 JSON 的 PowerShell 哈希表字面量> <binary|text>
+  local req=$1 mode=$2
+  run_ps <<PS
+\$id = [guid]::NewGuid().ToString('N')
+\$base = Join-Path \$env:TEMP "mullion-win-\$id"
+$req | ConvertTo-Json | Set-Content "\$base.json" -Encoding UTF8
+\$ps = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \`"\$mw\desktop.ps1\`" -Req \`"\$base\`""
+\$a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe \$ps"
+\$pr = New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive
+\$tn = "MullionWin-\$id"
+Register-ScheduledTask -TaskName \$tn -Action \$a -Principal \$pr -Force | Out-Null
+try {
+  Start-ScheduledTask -TaskName \$tn
+  \$deadline = (Get-Date).AddSeconds(30)
+  while (-not (Test-Path "\$base.done")) {
+    if ((Get-Date) -gt \$deadline) { [Console]::Error.WriteLine('win: 桌面任务 30s 未完成(用户未登录桌面或已锁定?)'); exit 2 }
+    Start-Sleep -Milliseconds 150
+  }
+  if (Test-Path "\$base.err") { [Console]::Error.WriteLine((Get-Content "\$base.err" -Raw -Encoding UTF8)); exit 1 }
+  if ('$mode' -eq 'binary') {
+    \$bytes = [IO.File]::ReadAllBytes("\$base.out")
+    \$o = [Console]::OpenStandardOutput(); \$o.Write(\$bytes, 0, \$bytes.Length); \$o.Flush()
+  } else { Get-Content "\$base.out" -Raw -Encoding UTF8 }
+} finally {
+  Unregister-ScheduledTask -TaskName \$tn -Confirm:\$false -ErrorAction SilentlyContinue
+  Remove-Item "\$base.*" -Force -ErrorAction SilentlyContinue
+}
+PS
+}
+
+# PowerShell 单引号字符串字面量
+psq() { printf "'%s'" "${1//\'/\'\'}"; }
+
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+case "${1:-}" in
+  run)
+    shift
+    if [ $# -gt 0 ]; then printf '%s' "$*" | run_ps; else run_ps; fi ;;
+  shot)
+    if [ -n "${2:-}" ]; then desktop "@{op='shot';pid=${2//[^0-9]/}}" binary
+    else desktop "@{op='shot'}" binary; fi ;;
+  windows) desktop "@{op='windows'}" text ;;
+  launch)
+    [ -n "${2:-}" ] || usage
+    desktop "@{op='launch';exe=$(psq "$2");args=$(psq "${3:-}");cwd=$(psq "${4:-}")}" text ;;
+  close)
+    [ -n "${2:-}" ] || usage
+    desktop "@{op='close';pid=${2//[^0-9]/}}" text ;;
+  install)
+    scp "${F[@]}" -q "$HERE/MullionWin.cs" "$HERE/desktop.ps1" "$HOST:"
+    ssh "${F[@]}" "$HOST" "$prelude"'$ErrorActionPreference="Stop";New-Item -ItemType Directory -Force $mw | Out-Null;Move-Item -Force (Join-Path $HOME "desktop.ps1") $mw;$cs=Join-Path $HOME "MullionWin.cs";Add-Type -TypeDefinition (Get-Content $cs -Raw -Encoding UTF8) -ReferencedAssemblies System.Drawing -OutputAssembly (Join-Path $mw "MullionWin.dll") -OutputType Library;Remove-Item $cs;Get-ChildItem $mw | ForEach-Object { "$($_.Name) $($_.Length)" }' ;;
+  *) usage ;;
+esac
