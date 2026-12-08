@@ -389,6 +389,14 @@ pub struct TunnelDial {
 /// 多久探一次「SSH 是不是已经死了」(S6)。
 const HEALTH_TICK: Duration = Duration::from_secs(2);
 
+/// 监管循环的可选行为。默认值 = 既有行为(退避重连)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TunnelOpts {
+    /// F402:`true` = **任何**失败(首拨失败、被拒、Running 之后断开)都直接 `Failed`,
+    /// 不退避、不重拨。用于「执行权隧道」:断了就是断了,不能自己回来(ADR-015 复核)。
+    pub end_on_disconnect: bool,
+}
+
 /// 一条在跑的隧道。**Drop 即停止** —— 句柄没人拿着的隧道还在本机 listen
 /// 一个端口,是安全问题不是资源问题。
 pub struct TunnelHandle {
@@ -451,7 +459,12 @@ async fn handle_failure(
     attempt: &mut u32,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     on_state: &StateSink,
+    end_now: bool,
 ) -> bool {
+    if end_now {
+        on_state(TunnelState::Failed(err.to_string()));
+        return false;
+    }
     *attempt += 1;
     match next_step(*attempt, &err) {
         Step::GiveUp(why) => {
@@ -479,7 +492,12 @@ async fn handle_failure(
 /// `-L`/`-D` 的 `listener` 由调用方**先 bind 好**再交进来(S1):端口占用要在
 /// 烧掉一次完整建链之前就报出来,而且这个 listener 跨重连不释放,免得端口
 /// 被别的进程抢走。`-R` 没有本机 listener,那类的端口冲突只能等远端拒绝。
-pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> TunnelHandle {
+pub fn spawn_tunnel_with(
+    forward: Forward,
+    dial: TunnelDial,
+    on_state: StateSink,
+    opts: TunnelOpts,
+) -> TunnelHandle {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         // 只有 `-R` 需要服务端回连的接收端。`-L`/`-D` 拿着一个没人 drain 的
@@ -514,7 +532,15 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
             let (mut conn, mut rx) = match dialed {
                 Ok(x) => x,
                 Err(e) => {
-                    if handle_failure(e, &mut attempt, &mut stop_rx, &on_state).await {
+                    if handle_failure(
+                        e,
+                        &mut attempt,
+                        &mut stop_rx,
+                        &on_state,
+                        opts.end_on_disconnect,
+                    )
+                    .await
+                    {
                         continue;
                     }
                     return;
@@ -525,7 +551,15 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
             if let Forward::Remote { bind, port, .. } = &forward {
                 if let Err(e) = conn.request_remote_forward(bind, *port).await {
                     conn.disconnect().await;
-                    if handle_failure(e, &mut attempt, &mut stop_rx, &on_state).await {
+                    if handle_failure(
+                        e,
+                        &mut attempt,
+                        &mut stop_rx,
+                        &on_state,
+                        opts.end_on_disconnect,
+                    )
+                    .await
+                    {
                         continue;
                     }
                     return;
@@ -576,7 +610,15 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
                 on_state(TunnelState::Stopped);
                 return;
             };
-            if !handle_failure(e, &mut attempt, &mut stop_rx, &on_state).await {
+            if !handle_failure(
+                e,
+                &mut attempt,
+                &mut stop_rx,
+                &on_state,
+                opts.end_on_disconnect,
+            )
+            .await
+            {
                 return;
             }
         }
@@ -585,6 +627,11 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
         stop: stop_tx,
         task,
     }
+}
+
+/// 以默认选项(退避重连)起一条隧道。
+pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> TunnelHandle {
+    spawn_tunnel_with(forward, dial, on_state, TunnelOpts::default())
 }
 
 #[cfg(test)]

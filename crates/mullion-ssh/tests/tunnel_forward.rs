@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use mullion_ssh::config::{AuthMethod, SshConfig};
 use mullion_ssh::known_hosts::{Fingerprint, HostKeyDecision, HostKeyFuture, HostKeyPolicy};
-use mullion_ssh::tunnel::{spawn_tunnel, Forward, TunnelDial, TunnelState};
+use mullion_ssh::tunnel::{
+    spawn_tunnel, spawn_tunnel_with, Forward, TunnelDial, TunnelOpts, TunnelState,
+};
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::Channel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -209,6 +211,46 @@ async fn spawn_freezable_proxy(
                     }
                 });
             }
+        }
+    });
+    addr
+}
+
+/// 掐断链路的代理:`kill` 置位后两个方向立刻关 socket,新连接也立刻被关。
+async fn spawn_killable_proxy(
+    upstream: std::net::SocketAddr,
+    kill: Arc<std::sync::atomic::AtomicBool>,
+) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect(upstream).await else {
+                return;
+            };
+            let (mut cr, mut cw) = client.into_split();
+            let (mut sr, mut sw) = server.into_split();
+            let kill = kill.clone();
+            tokio::spawn(async move {
+                let (mut a, mut b) = ([0u8; 4096], [0u8; 4096]);
+                loop {
+                    if kill.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::select! {
+                        r = cr.read(&mut a) => match r {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => if sw.write_all(&a[..n]).await.is_err() { return },
+                        },
+                        r = sr.read(&mut b) => match r {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => if cw.write_all(&b[..n]).await.is_err() { return },
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            });
         }
     });
     addr
@@ -631,5 +673,97 @@ async fn stop_and_wait_returns_within_its_limit_on_a_frozen_link() {
     assert!(
         handle.is_finished(),
         "返回时监管任务必须已经结束(正常退出或被 abort)"
+    );
+}
+
+fn remote_forward(port: u16, target_port: u16) -> Forward {
+    Forward::Remote {
+        bind: "127.0.0.1",
+        port,
+        target: ("127.0.0.1".into(), target_port),
+        on_target: Arc::new(|_| {}),
+    }
+}
+fn count(seen: &Arc<Mutex<Vec<TunnelState>>>, f: impl Fn(&TunnelState) -> bool) -> usize {
+    seen.lock().unwrap().iter().filter(|s| f(s)).count()
+}
+
+// 对照组:默认选项下链路被掐断会进退避重连。没有它,下面「不重连」可能只是代理没真断而假绿。
+#[tokio::test]
+async fn by_default_a_dropped_link_goes_into_backoff_and_redials() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let echo = spawn_tcp_echo().await;
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed).await;
+    let kill = Arc::new(AtomicBool::new(false));
+    let proxy = spawn_killable_proxy(sshd, kill.clone()).await;
+    let (seen, on_state) = sink();
+    let _h = spawn_tunnel(remote_forward(18091, echo.port()), dial_to(proxy), on_state);
+    assert!(wait_for(|| count(&seen, |s| matches!(s, TunnelState::Running)) == 1).await);
+    kill.store(true, Ordering::SeqCst);
+    assert!(
+        wait_for(|| count(&seen, |s| matches!(s, TunnelState::Reconnecting { .. })) >= 1).await,
+        "对照组:默认选项掐断链路后应进 Reconnecting,实际 {:?}",
+        seen.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn end_on_disconnect_fails_and_never_redials_after_the_link_drops() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let echo = spawn_tcp_echo().await;
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed).await;
+    let kill = Arc::new(AtomicBool::new(false));
+    let proxy = spawn_killable_proxy(sshd, kill.clone()).await;
+    let (seen, on_state) = sink();
+    let _h = spawn_tunnel_with(
+        remote_forward(18092, echo.port()),
+        dial_to(proxy),
+        on_state,
+        TunnelOpts {
+            end_on_disconnect: true,
+        },
+    );
+    assert!(wait_for(|| count(&seen, |s| matches!(s, TunnelState::Running)) == 1).await);
+    kill.store(true, Ordering::SeqCst);
+    assert!(
+        wait_for(|| count(&seen, |s| matches!(s, TunnelState::Failed(_))) == 1).await,
+        "掐断后必须落到 Failed,实际 {:?}",
+        seen.lock().unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let st = seen.lock().unwrap().clone();
+    assert_eq!(
+        st.iter()
+            .filter(|s| matches!(s, TunnelState::Connecting))
+            .count(),
+        1,
+        "不得再次拨号,实际轨迹 {st:?}"
+    );
+    assert!(
+        !st.iter()
+            .any(|s| matches!(s, TunnelState::Reconnecting { .. })),
+        "不得进退避,实际轨迹 {st:?}"
+    );
+}
+
+#[tokio::test]
+async fn end_on_disconnect_also_fails_immediately_when_the_server_denies_the_listen() {
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(false, echoed).await;
+    let (seen, on_state) = sink();
+    let _h = spawn_tunnel_with(
+        remote_forward(18093, 1),
+        dial_to(sshd),
+        on_state,
+        TunnelOpts {
+            end_on_disconnect: true,
+        },
+    );
+    assert!(wait_for(|| count(&seen, |s| matches!(s, TunnelState::Failed(_))) == 1).await);
+    assert_eq!(
+        count(&seen, |s| matches!(s, TunnelState::Reconnecting { .. })),
+        0
     );
 }

@@ -41,7 +41,7 @@
 - **发布**:`publish_tunnel_state` 本来就发布运行表,隐藏隧道带 sshd 位自然发出,别的实例 `others_live` 计入,不会误停 sshd。
 - **退出收口**:`wrap_up_before_exit` 遍历运行表快照,自然包含。
 - **终态**:「断即终止」的隧道断开后终态**写死为 `Failed`**(只有 `Failed` 经 sink 交回凭据;否则账本恒 >0、sshd 永不停)。
-  在 `mullion-ssh` 的 `spawn_tunnel` 监管循环加 `end_on_disconnect` 选项:首次 Running 之后任何断开 → 发 `Failed` 并退出,不退避重拨。
+  在 `mullion-ssh` 的 `spawn_tunnel` 监管循环加 `end_on_disconnect` 选项:**任何**失败(含首拨失败、远端拒绝、Running 之后断开)→ 发 `Failed` 并退出,不退避重拨。
 - **可见性**:pane 标题条标记(自绘图标,T9)+ **状态栏**常显「Windows 连接 N」(复核:不能只靠 pane,切走标签就看不见)。
   状态栏隧道计数改为统计运行表,而非只数库里的记录。
 
