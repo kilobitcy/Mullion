@@ -13920,12 +13920,31 @@ impl App {
         self.publish_tunnel_state(false);
     }
 
-    /// F402-C2:开启节点的 Windows 连接(**调用方已确认**;确认框属 C3)。
+    /// F402-C3:开启 Windows 连接的**唯一入口**。隐藏隧道无条件绕过 F401 同意闸,
+    /// 所以「这个节点用户在本机确认过」必须在这里查 —— `start_win_open` 的唯一调用点
+    /// 就在本函数里,且只在已确认的分支。别处不许直调(源码守护钉着)。
+    fn begin_win_open(&mut self, generation: u64, pane: PaneId) {
+        let Some((node, label)) = win_node_of(&self.tabs, generation, pane) else {
+            self.ui.set_error("找不到这个窗格的连接".into());
+            return;
+        };
+        let tag = crate::win_link::node_tag(&node);
+        let consented =
+            crate::shell::store::config_dir().is_some_and(|d| crate::win_consent::has(&d, &tag));
+        if !consented {
+            self.ui.win_link_confirm = Some((generation, pane, format!("节点:{label}({node})")));
+            return;
+        }
+        if let Err(e) = self.start_win_open(generation, pane) {
+            self.ui.set_error(e);
+        }
+    }
+
+    /// F402-C2:开启节点的 Windows 连接(**调用方已确认**:唯一调用者是 `begin_win_open`)。
     ///
     /// 节点键取 pane 所挂连接的最终一跳;无会话记录的连接(CLI 直连 / 快速连接)
     /// 不支持 —— 隐藏隧道要按 `session_id` 拨号。之后全程后台跑,结论经
     /// `UserEvent::WinOpen` 回流到 `drive_win_open`。
-    #[allow(dead_code)] // C3 接入
     fn start_win_open(&mut self, generation: u64, pane: PaneId) -> Result<(), String> {
         let (node, session_id, conn) = {
             let host = self
@@ -13974,7 +13993,6 @@ impl App {
 
     /// F402-C2:取消开启。提权已发出时只能「停止等待」—— `win_host::ensure` 阻塞在
     /// 线程里无法中断,它跑完回来时流水号已失配被丢(装配可能仍在后台完成)。
-    #[allow(dead_code)] // C3 接入
     fn cancel_win_open(&mut self, node: &str) {
         self.feed_win_open(node, crate::win_open::Ev::Cancel);
     }
@@ -14102,8 +14120,10 @@ impl App {
                     self.win_link_stop(node);
                     // 用户自己取消不是失败:只给提示条
                     if crate::win_open::is_user_cancel(&reason) {
-                        self.ui
-                            .set_toast(crate::ui::toast::Kind::Warn, "已取消开启 Windows 连接");
+                        self.ui.set_toast(
+                            crate::ui::toast::Kind::Warn,
+                            "已取消开启 Windows 连接(若已进行到管理员授权,装配可能仍在后台完成)",
+                        );
                     } else {
                         self.ui.set_error(format!("开启 Windows 连接失败:{reason}"));
                     }
@@ -16749,6 +16769,8 @@ impl ApplicationHandler<UserEvent> for App {
                             let tunnel_records: &[mullion_store::TunnelRecord] =
                                 self.store.as_ref().map_or(&[], |s| s.tunnels());
                             let tunnel_snap = self.tunnels.snapshot();
+                            // F402:成员表每帧只取一次(T3),不在逐 pane 里重算。
+                            let win_members = self.win_links.members();
                             let titles: Vec<crate::ui::pane_title::TitleView<'_>> =
                                 active_ws_of(&self.tabs)
                                     .map(|ws| {
@@ -16764,6 +16786,16 @@ impl ApplicationHandler<UserEvent> for App {
                                                     ws.pane(g.id).and_then(|p| p.tmux.as_deref()),
                                                     projects_now,
                                                 );
+                                                // F402:节点键走 `host_node_key`(与开启口径同源);
+                                                // `host_pending` 时同 `host`,不借主叶子那台的。
+                                                let win_host = ws
+                                                    .pane(g.id)
+                                                    .filter(|p| !p.host_pending)
+                                                    .and_then(|p| ws.hosts.get(p.host_ix));
+                                                let win_node = win_host.and_then(host_node_key);
+                                                let win_phase = win_node
+                                                    .as_deref()
+                                                    .and_then(|n| self.win_links.phase(n));
                                                 crate::ui::pane_title::TitleView {
                                                     geom: *g,
                                                     index: i + 1,
@@ -16868,9 +16900,26 @@ impl ApplicationHandler<UserEvent> for App {
                                                     attention: ws
                                                         .pane(g.id)
                                                         .is_some_and(|p| p.attention),
-                                                    // Task 4 接线
-                                                    win_menu: crate::win_link::WinMenu::Hidden,
-                                                    win_mark: crate::win_link::WinMark::None,
+                                                    // F402:右键菜单形态与标题条标记。
+                                                    win_menu: crate::win_link::menu_state(
+                                                        cfg!(windows) && !ws.is_drawer(g.id),
+                                                        ws.pane(g.id)
+                                                            .is_some_and(pane_is_connected),
+                                                        win_host.is_some_and(|h| {
+                                                            h.session_id.is_some()
+                                                        }),
+                                                        win_node.is_some(),
+                                                        win_phase,
+                                                    ),
+                                                    win_mark: win_mark_of(
+                                                        win_phase,
+                                                        win_node.as_deref(),
+                                                        crate::win_link::pane_key(
+                                                            ws.generation(),
+                                                            g.id.0,
+                                                        ),
+                                                        &win_members,
+                                                    ),
                                                 }
                                             })
                                             .collect()
@@ -17268,6 +17317,34 @@ impl ApplicationHandler<UserEvent> for App {
                                         ws.pane(pane).and_then(|p| ws.hosts.get(p.host_ix))
                                     {
                                         h.stats.refresh_country_now(std::time::Instant::now());
+                                    }
+                                }
+                            }
+                            // F402-C3:标题条右键菜单的 Windows 连接动作。开启走漏斗
+                            // (确认在漏斗里查);关闭走 `win_link_stop`,不直碰 `win_links`。
+                            if let Some((pane, pick)) = actions.win_menu_pane {
+                                if let Some(generation) =
+                                    active_ws_of(&self.tabs).map(|ws| ws.generation())
+                                {
+                                    use crate::ui::pane_title::WinMenuPick;
+                                    let node =
+                                        win_node_of(&self.tabs, generation, pane).map(|(n, _)| n);
+                                    match pick {
+                                        WinMenuPick::Start => self.begin_win_open(generation, pane),
+                                        WinMenuPick::Cancel => {
+                                            if let Some(n) = node {
+                                                self.cancel_win_open(&n);
+                                            }
+                                        }
+                                        WinMenuPick::Close => {
+                                            if let Some(n) = node {
+                                                self.win_link_stop(&n);
+                                                self.ui.set_toast(
+                                                    crate::ui::toast::Kind::Ok,
+                                                    "已关闭 Windows 连接",
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -17899,6 +17976,34 @@ impl ApplicationHandler<UserEvent> for App {
                                     Err(e) => self.ui.set_error(format!("没能记下本机确认:{e}")),
                                 },
                                 None => self.ui.set_error("找不到本机配置目录,没能记下确认".into()),
+                            }
+                        }
+                    }
+                }
+                // F402-C3:Windows 连接确认框的结果。确认 = 记下本机已确认,再**回到漏斗**
+                // `begin_win_open`(确认路径与已确认路径同一条,`start_win_open` 因此只有
+                // 一个调用点);取消(含 Esc/点遮罩)= 什么都不开。
+                if let Some(ok) = self.ui.win_link_confirm_reply.take() {
+                    if let Some((generation, pane, _)) = self.ui.win_link_confirm.take() {
+                        if ok {
+                            match win_node_of(&self.tabs, generation, pane) {
+                                Some((node, _)) => match crate::shell::store::config_dir() {
+                                    Some(d) => {
+                                        let tag = crate::win_link::node_tag(&node);
+                                        match crate::win_consent::give(&d, &tag) {
+                                            Ok(()) => self.begin_win_open(generation, pane),
+                                            Err(e) => {
+                                                self.ui.set_error(format!("没能记下本机确认:{e}"))
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        self.ui.set_error("找不到本机配置目录,没能记下确认".into())
+                                    }
+                                },
+                                None => self
+                                    .ui
+                                    .set_toast(crate::ui::toast::Kind::Warn, "窗格已经不在了"),
                             }
                         }
                     }
@@ -19601,6 +19706,36 @@ fn host_node_key(h: &crate::shell::workspace::HostConn) -> Option<String> {
     h.cfg
         .as_ref()
         .map(|c| crate::win_link::node_key(&c.user, &c.host, c.port))
+}
+
+/// F402-C3:`(generation, pane)` 所挂连接的节点键 + 展示名(会话名,取不到时 `label`
+/// 本身就是 user@host)。节点键走 `host_node_key`,不另算一份。纯取数。
+fn win_node_of(tabs: &Tabs<TabContent>, generation: u64, pane: PaneId) -> Option<(String, String)> {
+    let t = tabs.by_generation(generation)?.content.as_terminal()?;
+    let h = t.ws.pane(pane).and_then(|p| t.ws.hosts.get(p.host_ix))?;
+    Some((host_node_key(h)?, h.label.clone()))
+}
+
+/// F402-C3:标题条标记。phase 为 Opening/Open **且** 这块 pane 是该节点链接的成员才画;
+/// 节点上有链接不等于每块 pane 都亮。
+fn win_mark_of(
+    phase: Option<crate::win_link::Phase>,
+    node: Option<&str>,
+    key: crate::win_link::PaneId,
+    members: &[(String, crate::win_link::PaneId)],
+) -> crate::win_link::WinMark {
+    use crate::win_link::{Phase, WinMark};
+    let Some(n) = node else {
+        return WinMark::None;
+    };
+    if !members.iter().any(|(m, k)| m == n && *k == key) {
+        return WinMark::None;
+    }
+    match phase {
+        Some(Phase::Opening) => WinMark::Opening,
+        Some(Phase::Open) => WinMark::Open,
+        None => WinMark::None,
+    }
 }
 
 /// F402-C2:此刻连在节点 `node` 上的「已连接」pane 的键。口径同 `connected_win_panes`,
@@ -28442,7 +28577,7 @@ mod tests {
             .find("crate::win_open::is_user_cancel(&reason)")
             .expect("中止没区分用户取消");
         let warn = abort
-            .find("set_toast(crate::ui::toast::Kind::Warn, \"已取消开启 Windows 连接\")")
+            .find("\"已取消开启 Windows 连接(若已进行到管理员授权,装配可能仍在后台完成)\"")
             .expect("用户取消没给提示条");
         let err = abort.find("set_error(").unwrap();
         assert!(cancel < warn && warn < err, "取消分支须在错误卡片之前判掉");
@@ -28913,6 +29048,128 @@ mod tests {
             DISMISS_EXEMPT.contains(&Modal::WinLinkConfirm),
             "没进 DISMISS_EXEMPT"
         );
+    }
+
+    /// F402-C3 守护 1:`start_win_open` 的唯一调用点在漏斗 `begin_win_open` 里,且在
+    /// `win_consent::has` 之后;未确认就走弹框分支(设框在调用之前)。隐藏隧道绕过 F401
+    /// 同意闸,本机确认是 F402 全部的同意闸。
+    ///
+    /// 自证会变红:把调用挪出漏斗;删 `has(` 判据;把 `has(..)` 换成 `true`。
+    #[test]
+    fn start_win_open_is_called_only_from_the_funnel_after_the_consent_check() {
+        let src = strip_comments(prod_src());
+        assert_eq!(
+            src.matches("self.start_win_open(").count(),
+            1,
+            "start_win_open 有多个调用点:绕过确认闸"
+        );
+        let body = body_of(&src, "fn begin_win_open(");
+        let call = body.find("self.start_win_open(").expect("调用不在漏斗里");
+        let has = body.find("win_consent::has(").expect("漏斗没查本机确认");
+        let ask = body
+            .find("self.ui.win_link_confirm = Some(")
+            .expect("漏斗没有弹框分支");
+        assert!(has < call, "确认检查在开启之后");
+        assert!(ask < call, "弹框分支在开启之后:未确认也会开");
+        assert!(
+            !body.contains("consented = true") && !body.contains("is_some_and(|_| true)"),
+            "确认判据被换成恒真"
+        );
+        let cons = &body[body.find("let consented").unwrap()..];
+        assert!(
+            cons[..cons.find(';').unwrap()].contains("win_consent::has("),
+            "consented 不由 win_consent::has 决定"
+        );
+    }
+
+    /// F402-C3 守护 2/3:确认回复分支记下确认后**回到漏斗**,不直调 `start_win_open`;
+    /// 且先 `give` 再 `begin_win_open`(否则回到漏斗又弹一次框)。
+    ///
+    /// 自证会变红:把 `self.begin_win_open(` 改成 `self.start_win_open(`;或交换次序。
+    #[test]
+    fn the_win_link_confirm_reply_gives_consent_then_returns_to_the_funnel() {
+        let src = strip_comments(prod_src());
+        let at = src
+            .find("if let Some(ok) = self.ui.win_link_confirm_reply.take() {")
+            .expect("确认框的回答没人收");
+        let rest = &src[at..];
+        let arm = &rest[..brace_balanced_arm(&rest[rest.find('{').unwrap()..]).len()
+            + rest.find('{').unwrap()];
+        assert!(arm.contains("self.begin_win_open("), "确认后没回到漏斗");
+        assert!(
+            !arm.contains("start_win_open("),
+            "确认分支直调了 start_win_open"
+        );
+        let give = arm.find("win_consent::give(").expect("没记下确认");
+        let back = arm.find("self.begin_win_open(").unwrap();
+        assert!(give < back, "先回漏斗再记确认:漏斗会再弹一次框");
+        assert!(arm.contains("if ok {"), "取消也会开");
+    }
+
+    /// F402-C3 守护 4:view 构造里 `menu_state` 的第一个实参(supported)含 `cfg!(windows)`。
+    ///
+    /// 自证会变红:去掉 `cfg!(windows) &&`。
+    #[test]
+    fn the_title_menu_is_gated_on_the_windows_platform() {
+        let src = strip_comments(prod_src());
+        let at = src
+            .find("crate::win_link::menu_state(")
+            .expect("view 构造没算菜单形态");
+        let args = &src[at + "crate::win_link::menu_state(".len()..];
+        let first = &args[..args.find(',').unwrap()];
+        assert!(first.contains("cfg!(windows)"), "菜单没按平台门住: {first}");
+        assert_eq!(src.matches("crate::win_link::menu_state(").count(), 1);
+    }
+
+    /// F402-C3 守护 5:`win_node_of` 与 `start_win_open` 的节点键都走 `host_node_key`。
+    ///
+    /// 自证会变红:任一处改成直接 `win_link::node_key(`。
+    #[test]
+    fn the_node_key_is_computed_in_one_place_for_lookup_and_open() {
+        let src = strip_comments(prod_src());
+        for sig in ["fn win_node_of(", "fn start_win_open("] {
+            let b = body_of(&src, sig);
+            assert!(b.contains("host_node_key("), "{sig} 没走 host_node_key");
+            assert!(!b.contains("win_link::node_key("), "{sig} 另算了节点键");
+        }
+    }
+
+    /// F402-C3:取不到 pane / 标签 / 连接时 `win_node_of` 是 `None`。
+    /// (测试里造不出 `HostConn`,`Some` 路径靠上面的源码守护与实机。)
+    #[test]
+    fn win_node_of_is_none_when_there_is_no_such_connection() {
+        let tabs = tabs_with_one_pane(3);
+        assert!(
+            super::win_node_of(&tabs, 3, PaneId(1)).is_none(),
+            "没有 host 记录"
+        );
+        assert!(
+            super::win_node_of(&tabs, 99, PaneId(1)).is_none(),
+            "没有这个世代"
+        );
+    }
+
+    /// F402-C3:标记要「phase 有 且 pane 是成员」。节点开着不等于每块 pane 都亮。
+    #[test]
+    fn the_title_mark_needs_both_the_phase_and_membership() {
+        use crate::win_link::{pane_key, Phase, WinMark};
+        let k = pane_key(1, 2);
+        let members = vec![("u@h:22".to_string(), k)];
+        let m = |ph, node, key| super::win_mark_of(ph, node, key, &members);
+        assert_eq!(m(Some(Phase::Open), Some("u@h:22"), k), WinMark::Open);
+        assert_eq!(m(Some(Phase::Opening), Some("u@h:22"), k), WinMark::Opening);
+        assert_eq!(
+            m(Some(Phase::Open), Some("u@h:22"), pane_key(1, 3)),
+            WinMark::None,
+            "不是成员"
+        );
+        assert_eq!(
+            m(Some(Phase::Open), Some("x@h:22"), k),
+            WinMark::None,
+            "别的节点"
+        );
+        assert_eq!(m(None, Some("u@h:22"), k), WinMark::None);
+        assert_eq!(m(Some(Phase::Open), None, k), WinMark::None);
     }
 
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),

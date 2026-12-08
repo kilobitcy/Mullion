@@ -462,7 +462,6 @@ pub enum WinMark {
 }
 
 /// 菜单形态判定:平台不支持压过一切,其次是该节点已有的 phase,最后才看能不能开始。
-#[cfg_attr(not(test), allow(dead_code))] // C3 接入
 pub fn menu_state(
     supported: bool,
     connected: bool,
