@@ -405,8 +405,10 @@ impl TunnelHandle {
     }
 
     /// F401:发停止信号并等监管任务结束,超过 `limit` 就 abort。
-    /// 返回 `true` = 任务自己正常结束,`false` = 被 abort。两种情况下本机侧
-    /// socket 都已关闭(逐连接任务在 `serve_remote` 的 JoinSet 里,随 future 一起 drop)。
+    /// 返回 `true` = 任务自己正常结束,`false` = 被 abort。
+    /// **只能调用一次**:任务完成后再 poll `JoinHandle` 会 panic。
+    /// 本机侧 socket 已关闭这一点**只对 `Forward::Remote` 成立**(逐连接任务在
+    /// `serve_remote` 的 JoinSet 里,随 future 一起 drop);`-L`/`-D` 的逐连接任务仍是裸 spawn。
     pub async fn stop_and_wait(&mut self, limit: Duration) -> bool {
         let _ = self.stop.send(true);
         match tokio::time::timeout(limit, &mut self.task).await {

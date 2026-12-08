@@ -537,7 +537,8 @@ async fn dynamic_forward_answers_udp_associate_with_a_refusal_not_silence() {
 /// 断连,正在跑的命令就继续跑。
 ///
 /// 自证会变红:把 `serve_remote` 里的 `JoinSet` 换回裸 `tokio::spawn`,
-/// `closed` 永远等不到。
+/// 500ms 内 `closed` 等不到。等待窗口必须远小于 `TEARDOWN_STEP`(3 秒),
+/// 否则回退成裸 spawn 也会在 cancel/disconnect 超时之后断开而假绿。
 #[tokio::test]
 async fn stopping_a_remote_forward_on_a_frozen_link_still_closes_the_local_side() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -569,6 +570,8 @@ async fn stopping_a_remote_forward_on_a_frozen_link_still_closes_the_local_side(
         "回连没通"
     );
 
+    // 先等一会儿再查:瞬时检查在本机侧"稍后才断"时抓不住
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !closed.load(Ordering::SeqCst),
         "停止之前本机侧就已断开,判据无效"
@@ -577,12 +580,12 @@ async fn stopping_a_remote_forward_on_a_frozen_link_still_closes_the_local_side(
     frozen.store(true, Ordering::SeqCst);
     handle.stop();
     let t0 = std::time::Instant::now();
-    while !closed.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(2) {
+    while !closed.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_millis(500) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         closed.load(Ordering::SeqCst),
-        "链路半死时停隧道,本机目标 2 秒内没看到断连 —— Windows 上的命令会继续跑"
+        "链路半死时停隧道,本机目标 500ms 内没看到断连 —— Windows 上的命令会继续跑"
     );
 }
 
