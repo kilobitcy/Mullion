@@ -156,6 +156,23 @@ pub fn gate(auto: bool, consented: bool) -> Gate {
     }
 }
 
+/// F402:`gate` 的两个输入 `(auto, consented)`。纯函数。
+///
+/// 「首连策略」与「闸」原先共用 `mode == Auto`,隐藏隧道把二者拆开:它以 `Auto`
+/// 发起(不弹 TOFU 框),但闸不按自动路径拒;同意来自 F402 自己的确认框,
+/// 不看本机确认标记。普通隧道照旧:`auto` 跟模式走,`consented` 跟标记走。
+pub fn host_sshd_gate_inputs(
+    id: TunnelId,
+    mode: crate::tunnels::StartMode,
+    has_consent: bool,
+) -> (bool, bool) {
+    if id.is_hidden() {
+        (false, true)
+    } else {
+        (mode == crate::tunnels::StartMode::Auto, has_consent)
+    }
+}
+
 /// 认领标记:存在 = sshd 是 Mullion 启动的。不记录是哪个实例 —— 用 F338 看谁还活着。
 pub const CLAIM_FILE: &str = "host-sshd.claimed";
 /// 危险确认标记:本机确认过一次就不再问。按机器记,不进同步数据(复核 F3)。
@@ -439,6 +456,44 @@ mod tests {
     fn autostart_never_brings_up_a_linked_tunnel() {
         assert_eq!(gate(true, true), Gate::RefuseAuto);
         assert_eq!(gate(true, false), Gate::RefuseAuto);
+    }
+
+    /// F402:普通隧道的闸输入照旧 —— 自动 = 拒,手动 = 看本机确认标记。
+    #[test]
+    fn a_plain_tunnel_feeds_the_gate_its_mode_and_the_machine_consent() {
+        use crate::tunnels::StartMode;
+        let id = TunnelId(7);
+        assert_eq!(
+            host_sshd_gate_inputs(id, StartMode::Auto, false),
+            (true, false)
+        );
+        assert_eq!(
+            host_sshd_gate_inputs(id, StartMode::Auto, true),
+            (true, true)
+        );
+        assert_eq!(
+            host_sshd_gate_inputs(id, StartMode::Manual, false),
+            (false, false)
+        );
+        assert_eq!(
+            host_sshd_gate_inputs(id, StartMode::Manual, true),
+            (false, true)
+        );
+    }
+
+    /// F402:隐藏隧道虽以 `Auto` 发起(不弹 TOFU),闸不按自动路径拒;
+    /// 也不再看本机确认标记 —— F402 自己的确认框就是同意。
+    #[test]
+    fn a_hidden_tunnel_passes_the_gate_regardless_of_mode_and_marker() {
+        use crate::tunnels::StartMode;
+        let id = TunnelId::hidden_for("node-a");
+        for mode in [StartMode::Auto, StartMode::Manual] {
+            for has in [false, true] {
+                assert_eq!(host_sshd_gate_inputs(id, mode, has), (false, true));
+                let (a, c) = host_sshd_gate_inputs(id, mode, has);
+                assert_eq!(gate(a, c), Gate::Proceed);
+            }
+        }
     }
 
     #[test]

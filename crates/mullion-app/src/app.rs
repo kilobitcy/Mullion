@@ -13825,8 +13825,9 @@ impl App {
     /// F402:开启节点的 Windows 连接的隧道部分(C 阶段在装配完成后调用)。
     ///
     /// 记录在内存里合成、不进库:`-R` 远端 `port` → 本机 `127.0.0.1:22`,仅回环。
-    /// 不联动 sshd(`link_host_sshd: false`):联动的隧道在 `Auto` 下被 F401 的闸拒掉,
-    /// 本机 sshd 的装配与启停归 C 阶段。`Auto` = 只信已知主机,不弹 TOFU(节点已连过)。
+    /// 联动 sshd(`link_host_sshd: true`):最后一个 pane 离开后经 `stop_tunnel` → `retire`
+    /// 回收停 sshd。闸输入见 `host_sshd::host_sshd_gate_inputs`(隐藏隧道不按自动拒,
+    /// 同意来自 F402 自己的确认框)。`Auto` = 只信已知主机,不弹 TOFU(节点已连过)。
     /// 断即终止(`end_on_disconnect`):断了报 `Failed`,不重拨、重连后不恢复。
     #[allow(dead_code)] // C 阶段接入(开启流程第 6 步)
     fn win_link_open_tunnel(
@@ -13846,7 +13847,7 @@ impl App {
                 target_host: "127.0.0.1".into(),
                 target_port: 22,
                 expose: false,
-                link_host_sshd: false,
+                link_host_sshd: true,
             },
         };
         self.start_tunnel_with(
@@ -14157,7 +14158,8 @@ impl App {
         // `TrustedOnlyPolicy` **在类型上**就没有 `EventLoopProxy`,不可能弹窗
         // —— 半夜自动重连时弹一个没人看的模态框,等于隧道静默死掉。
         // F368:自动拉起时首连也只信已知主机 —— 开机 N 条并发弹 N 个 TOFU 框。
-        let auto = mode == crate::tunnels::StartMode::Auto;
+        // F402:隐藏隧道永不弹 TOFU 框(节点已连过),也不出「隧道启动中…」。
+        let auto = mode == crate::tunnels::StartMode::Auto || id.is_hidden();
         let first: Arc<dyn mullion_ssh::known_hosts::HostKeyPolicy> = if auto {
             Arc::new(crate::host_key::TrustedOnlyPolicy::new(
                 self.known_hosts.clone(),
@@ -14187,8 +14189,10 @@ impl App {
         let mut sshd_note: Option<&'static str> = None;
         let token: Option<crate::host_sshd::Token> = if rec.links_host_sshd() {
             let dir = crate::shell::store::config_dir();
-            let consented = dir.as_deref().is_some_and(crate::host_sshd::has_consent);
-            match crate::host_sshd::gate(auto, consented) {
+            let marker = dir.as_deref().is_some_and(crate::host_sshd::has_consent);
+            // F402:闸输入与上面的首连策略拆开 —— 隐藏隧道首连不弹框,但闸不按自动拒。
+            let (gate_auto, consented) = crate::host_sshd::host_sshd_gate_inputs(id, mode, marker);
+            match crate::host_sshd::gate(gate_auto, consented) {
                 crate::host_sshd::Gate::RefuseAuto => {
                     return Err("联动 sshd 的隧道不自动启动".into());
                 }
@@ -28231,7 +28235,7 @@ mod tests {
             st.find(needle)
                 .unwrap_or_else(|| panic!("start_tunnel_with 里找不到「{needle}」"))
         };
-        let gate = pos("crate::host_sshd::gate(auto, consented)");
+        let gate = pos("crate::host_sshd::gate(gate_auto, consented)");
         let start = pos("crate::host_sshd::start()?");
         let issue = pos("self.host_sshd_ledger.issue(id)");
         let sink = pos("let sink: mullion_ssh::tunnel::StateSink");
@@ -28266,6 +28270,35 @@ mod tests {
         assert!(
             !tail.contains("return") && !tail.contains(")?"),
             "issue 之后还有提前返回的路径,token 会泄漏"
+        );
+    }
+
+    /// F402:`start_tunnel_with` 的闸输入来自 `host_sshd_gate_inputs`(隐藏隧道不按自动拒),
+    /// 不再直接拿首连策略的 `auto` 喂闸;隐藏隧道首连仍不弹 TOFU;
+    /// `win_link_open_tunnel` 的合成记录联动 sshd。
+    ///
+    /// 自证会变红:把闸改回 `gate(auto, consented)`;去掉 `|| id.is_hidden()`;
+    /// 把合成记录改回 `link_host_sshd: false`。
+    #[test]
+    fn the_host_sshd_gate_is_fed_by_host_sshd_gate_inputs_and_hidden_tunnels_link_sshd() {
+        let src = strip_comments(prod_src());
+        let st = body_of(&src, "fn start_tunnel_with(");
+        let inputs = st
+            .find("let (gate_auto, consented) = crate::host_sshd::host_sshd_gate_inputs(id, mode, marker);")
+            .expect("闸输入没走 host_sshd_gate_inputs");
+        let gate = st
+            .find("crate::host_sshd::gate(gate_auto, consented)")
+            .expect("闸没吃纯函数的输出");
+        assert!(inputs < gate);
+        assert!(!st.contains("gate(auto,"), "闸又直接吃首连策略的 auto");
+        assert!(
+            st.contains("let auto = mode == crate::tunnels::StartMode::Auto || id.is_hidden();"),
+            "隐藏隧道首连会弹 TOFU 框"
+        );
+        let open = body_of(&src, "fn win_link_open_tunnel(");
+        assert!(
+            open.contains("link_host_sshd: true,") && !open.contains("link_host_sshd: false"),
+            "隐藏隧道没联动 sshd"
         );
     }
 
