@@ -37,6 +37,7 @@ pub struct TunnelRuntime {
 impl TunnelRuntime {
     /// 登记一条刚起来的隧道。同 id 已存在时把旧的交回(调用方负责收尾),
     /// 不再静默丢弃 —— 旧那条若联动 sshd,它的凭据也在里面。
+    #[must_use = "同 id 的旧隧道要交给收尾任务,不能直接丢"]
     pub fn insert(
         &mut self,
         id: TunnelId,
@@ -76,16 +77,12 @@ impl TunnelRuntime {
 
     /// 从表里摘掉并交回。**不再自己调 `handle.stop()`** —— 交给调用方决定是
     /// 立即丢弃(Drop 即发停止信号)还是等收尾。
+    #[must_use = "联动 sshd 的隧道要交给收尾任务,不能直接丢"]
     pub fn stop(&mut self, id: TunnelId) -> Option<Retired> {
         self.live.remove(&id).map(|l| Retired {
             handle: l.handle,
             token: l.token,
         })
-    }
-
-    /// F401:隧道进入 Failed 时取走凭据(监管任务已经结束,不需要等)。只能取一次。
-    pub fn take_token(&mut self, id: TunnelId) -> Option<crate::host_sshd::Token> {
-        self.live.get_mut(&id)?.token.take()
     }
 
     /// 每帧交给 UI 的快照。
@@ -94,6 +91,24 @@ impl TunnelRuntime {
             .iter()
             .map(|(id, l)| (*id, l.state.clone()))
             .collect()
+    }
+}
+
+/// F401:一次状态上报要不要顺带 release 联动 sshd 的凭据,返回要 release 的那张。
+///
+/// `token` 是状态 sink 闭包**按轮捕获**的凭据,不是按 id 从运行表里取的:
+/// 停了马上再启同一条隧道时,旧一轮的监管任务可能在停止信号之后才发 Failed
+/// (建链/请求远端转发那段不与停止信号竞争),按 id 取就会拿走新一轮的凭据。
+/// Failed = 监管任务已放弃(收尾已做完,本机侧 socket 已断),可以直接 release;
+/// 之后 `retire` 再 release 同一张是 `Ledger::release` 的空操作。
+pub fn token_to_release(
+    state: &TunnelState,
+    token: Option<crate::host_sshd::Token>,
+) -> Option<crate::host_sshd::Token> {
+    if matches!(state, TunnelState::Failed(_)) {
+        token
+    } else {
+        None
     }
 }
 
@@ -1029,16 +1044,32 @@ mod tests {
         assert_eq!(old.token, Some(tok));
     }
 
-    /// F401:Failed 之后凭据只能取一次 —— 再点停止不会重复 release。
-    #[tokio::test]
-    async fn the_token_of_a_failed_tunnel_can_be_taken_once() {
-        let mut rt = TunnelRuntime::default();
+    /// F401 复核 F-1:同一条隧道停了马上再启,旧一轮的 Failed 晚到,**不许**
+    /// 动新一轮的凭据。release 认的是 sink 闭包按轮捕获的那张凭据,不是按 id
+    /// 从表里取 —— 按 id 取的话旧 Failed 会把新一轮的凭据拿走 release,新隧道
+    /// 还在跑 sshd 就被停了。
+    ///
+    /// 自证会变红:把 `token_to_release` 改成不看状态恒返回 `token`(第一条
+    /// 非 Failed 断言红)。
+    #[test]
+    fn a_late_failed_from_the_old_round_cannot_release_the_new_rounds_token() {
+        let failed = TunnelState::Failed("x".into());
         let mut ledger = crate::host_sshd::Ledger::default();
-        let tok = ledger.issue(TunnelId(1));
-        let _ = rt.insert(TunnelId(1), dummy_handle().await, Some(tok));
-        assert_eq!(rt.take_token(TunnelId(1)), Some(tok));
-        assert_eq!(rt.take_token(TunnelId(1)), None);
-        assert_eq!(rt.stop(TunnelId(1)).unwrap().token, None);
+        let old = ledger.issue(TunnelId(1));
+        // 用户点停止:收尾任务 release 旧凭据。
+        assert!(ledger.release(old));
+        // 马上再启:新一轮。
+        let new = ledger.issue(TunnelId(1));
+        // 旧监管任务在停止信号之后才发 Failed —— 它的 sink 捕获的是 `old`。
+        let late = token_to_release(&failed, Some(old));
+        assert_eq!(late, Some(old), "Failed 必须交出本轮的凭据");
+        assert!(!ledger.release(old), "旧凭据重复 release 必须是空操作");
+        assert_eq!(ledger.live(), 1, "新一轮的凭据被旧 Failed 误减了");
+        // 只有 Failed 才 release;没有凭据(普通隧道)什么都不交。
+        assert_eq!(token_to_release(&TunnelState::Running, Some(new)), None);
+        assert_eq!(token_to_release(&TunnelState::Stopped, Some(new)), None);
+        assert_eq!(token_to_release(&failed, None), None);
+        assert_eq!(token_to_release(&failed, Some(new)), Some(new));
     }
 
     #[test]

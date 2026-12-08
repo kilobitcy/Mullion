@@ -13662,7 +13662,10 @@ impl App {
         };
         let proxy = self.proxy.clone();
         self._runtime.spawn(async move {
-            handle.stop_and_wait(Duration::from_secs(5)).await;
+            // 上限须盖住监管任务的收尾:mullion-ssh 里撤远端侦听、disconnect
+            // 各有 `TEARDOWN_STEP`(3s)超时,共 6s。上限比它短的话半死链路必走
+            // abort,disconnect 发不出去;7s = 两步 + 1s 余量。
+            handle.stop_and_wait(Duration::from_secs(7)).await;
             let _ = proxy.send_event(UserEvent::HostSshdRelease { token });
         });
     }
@@ -13770,9 +13773,18 @@ impl App {
         let retry: Arc<dyn mullion_ssh::known_hosts::HostKeyPolicy> = Arc::new(
             crate::host_key::TrustedOnlyPolicy::new(self.known_hosts.clone()),
         );
+        // F401:本轮的联动 sshd 凭据,**在 spawn 之前**定下(Task 6 在此 issue)。
+        // 同一个变量既给状态 sink 捕获(Failed 时 release 的是本轮这张,旧一轮
+        // 晚到的 Failed 动不了新一轮,见 `tunnels::token_to_release`),又登记进运行表
+        // (停止时由 `retire` 收尾)。
+        let token: Option<crate::host_sshd::Token> = None;
         let proxy = self.proxy.clone();
         let sink: mullion_ssh::tunnel::StateSink = Arc::new(move |state| {
+            let release = crate::tunnels::token_to_release(&state, token);
             let _ = proxy.send_event(UserEvent::TunnelState { id, state });
+            if let Some(token) = release {
+                let _ = proxy.send_event(UserEvent::HostSshdRelease { token });
+            }
         });
         let handle = {
             // `spawn_tunnel` 内部是 `tokio::spawn`,要 runtime 上下文;
@@ -13789,7 +13801,7 @@ impl App {
             )
         };
         // F401:同 id 的旧隧道交回来了 —— 照样走收尾,凭据不能丢。
-        if let Some(old) = self.tunnels.insert(id, handle, None) {
+        if let Some(old) = self.tunnels.insert(id, handle, token) {
             self.retire(old);
         }
         self.publish_tunnel_state(false);
@@ -13967,12 +13979,6 @@ impl App {
         };
         self.tunnel_target_faults.on_state(id, &state);
         self.publish_tunnel_state(false);
-        // F401:Failed = 监管任务已经放弃并结束,本机侧 socket 已断,直接 release。
-        if matches!(state, mullion_ssh::tunnel::TunnelState::Failed(_)) {
-            if let Some(token) = self.tunnels.take_token(id) {
-                self.on_host_sshd_release(token);
-            }
-        }
         // F368:自动拉起的那条还没跑起来就挂了 → 停掉、重新发布(否则别的
         // 窗口一直显示「在另一个窗口连接中…」)、**不播** F115 toast(N 条
         // 就是 N 个 toast),计进状态栏「N 条未自动启动」。
@@ -27198,6 +27204,60 @@ mod tests {
             .matches("self.tunnels.stop(")
             .count();
         assert_eq!((hits, inside), (1, 1), "有停止入口绕过了 stop_tunnel");
+    }
+
+    /// F401 复核 R-3:收尾任务必须**先**等监管任务结束(本机侧 socket 已断)
+    /// **再**发 `HostSshdRelease`。反过来 = 先停 sshd,已有会话照样在跑(实测 E2)。
+    ///
+    /// 自证会变红:把 `retire` 里两句的次序颠倒。
+    #[test]
+    fn retire_waits_for_the_tunnel_before_releasing_sshd() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn retire(");
+        let wait = body
+            .find("handle.stop_and_wait(")
+            .expect("收尾任务没等隧道结束");
+        let release = body
+            .find("UserEvent::HostSshdRelease")
+            .expect("收尾任务没发 release");
+        assert!(wait < release, "先 release 后等隧道 —— sshd 停了会话还在");
+    }
+
+    /// F401 复核 F-1:Failed 的 release 认的是**本轮**凭据。凭据在 `spawn_tunnel`
+    /// 之前定下,同一个变量既被状态 sink 捕获、又登记进运行表;`accept_tunnel_state`
+    /// 不再按 id 从表里取凭据(旧一轮晚到的 Failed 会取走新一轮的)。
+    /// 纯层判据见 `tunnels::tests::a_late_failed_from_the_old_round_cannot_release_the_new_rounds_token`。
+    ///
+    /// 自证会变红:sink 里去掉 `token_to_release`;或 `insert` 改传 `None`。
+    #[test]
+    fn failed_releases_the_token_of_its_own_round() {
+        let src = strip_comments(prod_src());
+        let st = body_of(&src, "fn start_tunnel(");
+        let sink = st
+            .find("let sink: mullion_ssh::tunnel::StateSink")
+            .expect("找不到状态 sink");
+        let spawn = st
+            .find("mullion_ssh::tunnel::spawn_tunnel(")
+            .expect("找不到 spawn_tunnel");
+        let sink_body = &st[sink..spawn];
+        assert!(
+            sink_body.contains("crate::tunnels::token_to_release(&state, token)")
+                && sink_body.contains("UserEvent::HostSshdRelease { token }"),
+            "Failed 没按本轮凭据 release"
+        );
+        let decl = st
+            .find("let token: Option<crate::host_sshd::Token>")
+            .expect("凭据没在 spawn 前定下");
+        assert!(decl < sink, "凭据要在 sink 之前定下");
+        assert!(
+            st.contains("self.tunnels.insert(id, handle, token)"),
+            "登记进运行表的不是同一张凭据"
+        );
+        let acc = body_of(&src, "fn accept_tunnel_state(");
+        assert!(
+            !acc.contains("on_host_sshd_release") && !acc.contains("token"),
+            "accept_tunnel_state 又按 id 取凭据了 —— 旧轮 Failed 会误放新轮"
+        );
     }
 
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),
