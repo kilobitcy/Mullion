@@ -717,7 +717,7 @@ async fn end_on_disconnect_fails_and_never_redials_after_the_link_drops() {
     let kill = Arc::new(AtomicBool::new(false));
     let proxy = spawn_killable_proxy(sshd, kill.clone()).await;
     let (seen, on_state) = sink();
-    let _h = spawn_tunnel_with(
+    let h = spawn_tunnel_with(
         remote_forward(18092, echo.port()),
         dial_to(proxy),
         on_state,
@@ -746,6 +746,7 @@ async fn end_on_disconnect_fails_and_never_redials_after_the_link_drops() {
             .any(|s| matches!(s, TunnelState::Reconnecting { .. })),
         "不得进退避,实际轨迹 {st:?}"
     );
+    assert!(h.is_finished(), "Failed 之后监管任务必须已结束(不重拨)");
 }
 
 #[tokio::test]
@@ -766,4 +767,50 @@ async fn end_on_disconnect_also_fails_immediately_when_the_server_denies_the_lis
         count(&seen, |s| matches!(s, TunnelState::Reconnecting { .. })),
         0
     );
+    assert_eq!(
+        count(&seen, |s| matches!(s, TunnelState::Connecting)),
+        1,
+        "被拒不得再次拨号,实际 {:?}",
+        seen.lock().unwrap()
+    );
+}
+
+// 竞态:用户停止与断线并发时以用户意图为准,不能把一次主动停止报成 Failed。
+// 窗口很窄,所以循环多轮,任一轮出现 Failed 即失败。
+#[tokio::test]
+async fn end_on_disconnect_reports_stopped_not_failed_when_stop_wins() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let echo = spawn_tcp_echo().await;
+    for round in 0..20 {
+        let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+        let sshd = spawn_fwd_server(true, echoed).await;
+        let kill = Arc::new(AtomicBool::new(false));
+        let proxy = spawn_killable_proxy(sshd, kill.clone()).await;
+        let (seen, on_state) = sink();
+        let h = spawn_tunnel_with(
+            remote_forward(18094, echo.port()),
+            dial_to(proxy),
+            on_state,
+            TunnelOpts {
+                end_on_disconnect: true,
+            },
+        );
+        assert!(wait_for(|| count(&seen, |s| matches!(s, TunnelState::Running)) == 1).await);
+        h.stop();
+        kill.store(true, Ordering::SeqCst);
+        assert!(
+            wait_for(|| h.is_finished()).await,
+            "第 {round} 轮:监管任务应结束,实际 {:?}",
+            seen.lock().unwrap()
+        );
+        let st = seen.lock().unwrap().clone();
+        assert!(
+            !st.iter().any(|s| matches!(s, TunnelState::Failed(_))),
+            "第 {round} 轮:停止先到不得报 Failed,实际轨迹 {st:?}"
+        );
+        assert!(
+            matches!(st.last(), Some(TunnelState::Stopped)),
+            "第 {round} 轮:末状态应为 Stopped,实际轨迹 {st:?}"
+        );
+    }
 }

@@ -394,6 +394,7 @@ const HEALTH_TICK: Duration = Duration::from_secs(2);
 pub struct TunnelOpts {
     /// F402:`true` = **任何**失败(首拨失败、被拒、Running 之后断开)都直接 `Failed`,
     /// 不退避、不重拨。用于「执行权隧道」:断了就是断了,不能自己回来(ADR-015 复核)。
+    /// 半死链路上 `Failed` 要等 teardown 后才发,最长约 `HEALTH_TICK` + 2×`TEARDOWN_STEP`。
     pub end_on_disconnect: bool,
 }
 
@@ -462,7 +463,12 @@ async fn handle_failure(
     end_now: bool,
 ) -> bool {
     if end_now {
-        on_state(TunnelState::Failed(err.to_string()));
+        // 停止与断线并发时以用户意图为准:停止信号已置位就报 Stopped。
+        if *stop.borrow() {
+            on_state(TunnelState::Stopped);
+        } else {
+            on_state(TunnelState::Failed(err.to_string()));
+        }
         return false;
     }
     *attempt += 1;
@@ -492,6 +498,8 @@ async fn handle_failure(
 /// `-L`/`-D` 的 `listener` 由调用方**先 bind 好**再交进来(S1):端口占用要在
 /// 烧掉一次完整建链之前就报出来,而且这个 listener 跨重连不释放,免得端口
 /// 被别的进程抢走。`-R` 没有本机 listener,那类的端口冲突只能等远端拒绝。
+///
+/// `opts` 见 [`TunnelOpts`]。
 pub fn spawn_tunnel_with(
     forward: Forward,
     dial: TunnelDial,
