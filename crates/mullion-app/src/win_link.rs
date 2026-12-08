@@ -441,10 +441,10 @@ pub fn claude_md_snippet() -> &'static str {
      本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。连接由 Mullion 在用户开启后临时建立,\
      断线或用户关闭后即失效,不会自动恢复;失败时请告知用户重新开启,不要自行重试开启。\n\
      - `win run <powershell 命令>`:在 Windows 上执行命令\n\
-     - `win shot`:截取屏幕\n\
-     - `win windows`:列出窗口\n\
-     - `win launch <程序>`:启动程序\n\
-     - `win close <窗口>`:关闭窗口\n\
+     - `win shot [PID]`:截屏(全部显示器,或某进程主窗口),PNG 写到 stdout\n\
+     - `win windows`:列出有主窗口的进程(PID、标题)\n\
+     - `win launch <exe> [参数串] [目录]`:在用户桌面上起程序,返回 PID\n\
+     - `win close <PID>`:关闭该进程的主窗口\n\
      - `win get <远端路径> <本地路径>`:从 Windows 取文件\n\
      - `win put <本地路径> <远端路径>`:向 Windows 放文件\n"
 }
