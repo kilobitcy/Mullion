@@ -314,9 +314,10 @@ impl Flow {
             (Stage::NodeInstall, Ev::NodeInstalled(r)) => match r {
                 Err(e) => self.abort(format!("节点装配失败:{e}")),
                 Ok(()) => {
+                    // 本轮已提权登记过公钥(非 Skip)就不再为 KeyNotAuthorized 二次提权
                     self.stage = Stage::SelfCheck {
                         attempt: 0,
-                        reauthorized: false,
+                        reauthorized: self.mode != EnsureMode::Skip,
                     };
                     Act::SelfCheck {
                         port: self.port,
@@ -417,10 +418,15 @@ mod tests {
         }))
     }
 
-    /// 推到 NodeInstalled(Ok) 之后(下一动作为首个 SelfCheck)。
+    /// 推到 NodeInstalled(Ok) 之后(下一动作为首个 SelfCheck)。探测结论 Skip。
     fn up_to_installed(f: &mut Flow) -> Act {
+        up_to_installed_via(f, EnsureMode::Skip)
+    }
+
+    /// 同上,探测结论为 `mode`(主机公钥探测时已在)。
+    fn up_to_installed_via(f: &mut Flow, mode: EnsureMode) -> Act {
         f.on(Ev::NodeKey(Ok(NODE_PUB.into())));
-        f.on(probe(EnsureMode::Skip, Some(HOST_PUB)));
+        f.on(probe(mode, Some(HOST_PUB)));
         f.on(no_cfg());
         f.on(Ev::WindowsReady(Ok(HOST_PUB.into())));
         f.on(Ev::HelpersReady(Ok(())));
@@ -659,6 +665,32 @@ mod tests {
         assert!(matches!(a, Act::Abort { .. }), "{a:?}");
     }
 
+    /// 本轮已提权登记过公钥(Full / AuthorizeOnly)仍被拒:再提权一次也不会变,
+    /// 直接中止 —— 不许为 KeyNotAuthorized 弹第二次 UAC。
+    #[test]
+    fn key_not_authorized_after_this_run_already_authorized_aborts_without_second_uac() {
+        for mode in [EnsureMode::Full, EnsureMode::AuthorizeOnly] {
+            let (mut f, _) = Flow::start(ctx());
+            assert_eq!(
+                up_to_installed_via(&mut f, mode),
+                Act::SelfCheck {
+                    port: 2222,
+                    delay_ms: 0
+                },
+                "{mode:?}"
+            );
+            assert_eq!(
+                f.on(Ev::SelfChecked(SelfCheck::KeyNotAuthorized)),
+                Act::Abort {
+                    reason: "登记本节点公钥后仍被 Windows 拒绝".into()
+                },
+                "{mode:?}"
+            );
+            assert!(f.is_finished(), "{mode:?}");
+        }
+    }
+
+    /// Skip(本轮没提权,只凭本机标记)被拒:标记可能陈旧,恰好再授权一次。
     #[test]
     fn key_not_authorized_reauthorizes_exactly_once() {
         let (mut f, _) = Flow::start(ctx());
