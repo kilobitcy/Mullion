@@ -577,6 +577,26 @@ struct ProjectTakeover {
 /// (用户早就自己看出来了)。
 const ATTACH_CHECK_GRACE: Duration = Duration::from_secs(4);
 
+/// F401:联动 sshd 隧道收尾时等监管任务的上限,超过就 abort(见 `App::retire`)。
+const RETIRE_LIMIT: Duration = Duration::from_secs(7);
+
+/// F401:退出时等在途收尾任务,总上限 `cap`。只交回**正常结束**的那些的凭据:
+/// 结束 = `stop_and_wait` 已返回 = 本机侧 socket 已关,可以放心判停 sshd。
+/// 没等到 / 任务 panic 的不交回 —— 账本仍计数,sshd 留给下次启动或别的实例补停。
+async fn settle_retiring(
+    retiring: Vec<(crate::host_sshd::Token, tokio::task::JoinHandle<()>)>,
+    cap: Duration,
+) -> Vec<crate::host_sshd::Token> {
+    let deadline = tokio::time::Instant::now() + cap;
+    let mut settled = Vec::new();
+    for (token, task) in retiring {
+        if let Ok(Ok(())) = tokio::time::timeout_at(deadline, task).await {
+            settled.push(token);
+        }
+    }
+    settled
+}
+
 /// F273:定时备份**多久看一眼盘**。与用户配的 `interval_min` 是两回事 ——
 /// 那个归 `cloud::should_upload` 管,这个只为不每帧去读那四个文件算指纹。
 ///
@@ -2609,6 +2629,9 @@ pub struct App {
     tunnel_others: Vec<mullion_store::OtherTunnel>,
     /// F401:本实例联动启动发出去、还没 release 的凭据。
     host_sshd_ledger: crate::host_sshd::Ledger,
+    /// F401:联动 sshd 隧道的收尾任务。退出时 `wrap_up_before_exit` 要等它们,
+    /// 因为那时它们发的 `HostSshdRelease` 已经没人收了。
+    retiring: Vec<(crate::host_sshd::Token, tokio::task::JoinHandle<()>)>,
     /// F338:上一次发布出去的本实例隧道表。「没变就不重写」的比较基准;
     /// `None` = 还没发布过。
     tunnel_published: Option<Vec<(mullion_store::TunnelId, mullion_store::RemoteTunnelState)>>,
@@ -3506,6 +3529,7 @@ impl App {
                 - Duration::from_secs(mullion_store::HEARTBEAT_INTERVAL_SECS),
             tunnel_others: Vec::new(),
             host_sshd_ledger: Default::default(),
+            retiring: Vec::new(),
             tunnel_published: None,
             tunnel_others_read_at: Instant::now(),
             tunnel_autostart: None,
@@ -3646,6 +3670,16 @@ impl App {
         if let Some(store) = self.store.as_ref() {
             self.tunnel_autostart = Some(crate::tunnels::Autostart::new(store.tunnels()));
         }
+        // F401:补停上次崩溃留下的 sshd。**先读别的实例**再判:`tunnel_others`
+        // 此刻还是空的,直接判会把别的实例正在用的 sshd 停掉。
+        if let Some(dir) = crate::shell::store::config_dir() {
+            self.tunnel_others = mullion_store::read_other_tunnels(
+                &dir,
+                &self.instance_id,
+                mullion_store::now_secs(),
+            );
+        }
+        self.evaluate_host_sshd();
         // F288 D1:**启动不再自动弹任何窗**。原来这里是个 `if/else` ——
         // 有历史就弹恢复列表、没有就弹会话管理器。F288 把那两样都摊成了
         // 启动页上的列(会话是第二列、现场是第三列),弹窗于是只剩下遮挡:
@@ -4497,6 +4531,37 @@ impl App {
     /// 两句的**顺序不能换**:心跳一撤,别的实例这一刻起就有权把这个槽位当成
     /// 「没人用」并裁掉它(D5),而我们要写的那份布局还在内存里。
     fn wrap_up_before_exit(&mut self) {
+        // F401:先把隧道全停掉、等联动 sshd 的那些收尾完(本机侧 socket 已断),
+        // 再判停 sshd —— 反过来停了 sshd 会话照样在跑(实测 E2)。普通隧道
+        // 走漏斗也就是丢弃句柄,和原来随进程死一样。
+        //
+        // 「在途」的收尾(用户刚点停止就关窗)也在 `self.retiring` 里一起等:它们的
+        // `HostSshdRelease` 事件在事件循环停了之后永远到不了,不在这里交回凭据
+        // 的话账本恒计数、sshd 恒 Keep。
+        //
+        // 上限 `RETIRE_LIMIT` + 1s:每个收尾任务自己在 `RETIRE_LIMIT` 内必然结束
+        // (超时即 abort 并等 abort 落地 = 本机侧 socket 已关),所以等得到的都能
+        // 安全交回。没等到的不交回 —— 宁可 sshd 晚停(下次启动 / 别的实例 15 秒
+        // 一轮补停),不能在 socket 可能还开着时停。只在半死链路上才会等满。
+        let ids: Vec<_> = self
+            .tunnels
+            .snapshot()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.stop_tunnel(id);
+        }
+        self.publish_tunnel_state(false);
+        let retiring = std::mem::take(&mut self.retiring);
+        let settled = self._runtime.block_on(settle_retiring(
+            retiring,
+            RETIRE_LIMIT + Duration::from_secs(1),
+        ));
+        for token in settled {
+            self.host_sshd_ledger.release(token);
+        }
+        self.evaluate_host_sshd();
         self.save_layout_if_changed();
         self.release_alive();
     }
@@ -4591,6 +4656,9 @@ impl App {
             mark_ui_dirty!(self.ui_dirty);
             self.request_ui_redraw();
         }
+        // F401:每个周期都判(不只是变了才判):崩溃实例的状态文件过了宽限期
+        // 才消失,那一刻 `others` 不一定和上次不同。
+        self.evaluate_host_sshd();
     }
 
     /// F338:隧道页看得见时,下一次读别的实例状态的时刻。
@@ -13678,24 +13746,73 @@ impl App {
             return;
         };
         let proxy = self.proxy.clone();
-        self._runtime.spawn(async move {
+        let task = self._runtime.spawn(async move {
             // 上限须盖住监管任务的收尾:mullion-ssh 里撤远端侦听、disconnect
             // 各有 `TEARDOWN_STEP`(3s)超时,共 6s。上限比它短的话半死链路必走
             // abort,disconnect 发不出去;7s = 两步 + 1s 余量。
-            handle.stop_and_wait(Duration::from_secs(7)).await;
+            handle.stop_and_wait(RETIRE_LIMIT).await;
             let _ = proxy.send_event(UserEvent::HostSshdRelease { token });
         });
+        // 退出时事件循环已停,上面那个 release 事件永远到不了(T11 同族):
+        // 把任务留下来,`wrap_up_before_exit` 直接等它、自己交回凭据。
+        self.retiring.push((token, task));
     }
 
     /// F401:凭据回收。账本认得这张凭据才往下判(重复 release 是 no-op)。
     fn on_host_sshd_release(&mut self, token: crate::host_sshd::Token) {
+        // 顺带清掉已结束的收尾任务,免得集合只涨不跌。
+        self.retiring.retain(|(_, t)| !t.is_finished());
         if self.host_sshd_ledger.release(token) {
             self.evaluate_host_sshd();
         }
     }
 
-    /// F401:判断要不要停本机 sshd。Task 7 实现。
-    fn evaluate_host_sshd(&mut self) {}
+    /// F401:该不该停 sshd。时机有四个:release 之后、实例启动时、F338 读别的实例时
+    /// (平时 15 秒一次,所以崩溃实例留下的 sshd 最晚在一个周期内被补停)、退出前。
+    /// 没认领过就只看一眼标记文件,零 SCM 查询;认领过也只查一次。不在每帧调用(T3)。
+    fn evaluate_host_sshd(&mut self) {
+        let Some(dir) = crate::shell::store::config_dir() else {
+            return;
+        };
+        let claimed = crate::host_sshd::is_claimed(&dir);
+        if !claimed {
+            return; // 没认领过:不是我们的 sshd,连 SCM 都不用查
+        }
+        let linked: std::collections::BTreeSet<_> = self
+            .store
+            .as_ref()
+            .map(|s| {
+                s.tunnels()
+                    .iter()
+                    .filter(|t| t.links_host_sshd())
+                    .map(|t| t.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let facts = crate::host_sshd::Facts {
+            claimed,
+            sshd_running: crate::host_sshd::is_running(),
+            own_live: self.host_sshd_ledger.live(),
+            others_live: crate::host_sshd::others_live(&self.tunnel_others, &linked),
+        };
+        match crate::host_sshd::verdict(facts) {
+            crate::host_sshd::Verdict::Keep => {}
+            crate::host_sshd::Verdict::Unclaim => crate::host_sshd::unclaim(&dir),
+            crate::host_sshd::Verdict::StopAndUnclaim => match crate::host_sshd::stop() {
+                Ok(()) => {
+                    crate::host_sshd::unclaim(&dir);
+                    log::info!(target: "mullion", "F401:联动隧道都已停止,已停掉本机 sshd");
+                    self.ui
+                        .set_toast(crate::ui::toast::Kind::Ok, "已停掉本机 sshd");
+                }
+                Err(e) => {
+                    // 不删标记:下一个周期再试
+                    log::warn!(target: "mullion", "F401:{e}");
+                    self.ui.set_error(e);
+                }
+            },
+        }
+    }
 
     /// F111/F112/F113:按一条隧道记录起一条转发。
     ///
@@ -27320,6 +27437,106 @@ mod tests {
             .find("UserEvent::HostSshdRelease")
             .expect("收尾任务没发 release");
         assert!(wait < release, "先 release 后等隧道 —— sshd 停了会话还在");
+    }
+
+    /// F401:退出时先停隧道、等收尾(含在途的)、交回凭据,**再**判停 sshd,
+    /// 且都在撤心跳 / 撤状态文件之前(实测 E2:顺序反了会话会继续跑)。
+    ///
+    /// 自证会变红:把 `evaluate_host_sshd` 挪到 `settle_retiring` 之前;
+    /// 或删掉 `std::mem::take(&mut self.retiring)` 那一句。
+    #[test]
+    fn exit_retires_linked_tunnels_before_deciding_on_sshd() {
+        let body = body_of(prod_src(), "fn wrap_up_before_exit(");
+        let pos = |s: &str| body.find(s).unwrap_or_else(|| panic!("退出收口缺 {s}"));
+        let stop = pos("self.stop_tunnel(id);");
+        let take = pos("std::mem::take(&mut self.retiring)");
+        let settle = pos("block_on(settle_retiring(");
+        let release = pos("self.host_sshd_ledger.release(token);");
+        let judge = pos("self.evaluate_host_sshd();");
+        let alive = pos("self.release_alive();");
+        assert!(
+            stop < take && take < settle && settle < release && release < judge && judge < alive,
+            "必须先停隧道、等收尾、交回凭据,再判停 sshd"
+        );
+    }
+
+    /// F401:收尾任务要留进 `self.retiring`。退出时事件循环已停,它发的
+    /// `HostSshdRelease` 永远到不了(T11 同族);不留的话退出时等不到它,
+    /// 账本恒计数,sshd 恒不停。
+    ///
+    /// 自证会变红:删掉 `retire` 里 `self.retiring.push(` 那句。
+    #[test]
+    fn retire_keeps_its_task_for_the_exit_to_wait_on() {
+        let body = body_of(prod_src(), "fn retire(");
+        let spawn = body
+            .find("let task = self._runtime.spawn(")
+            .expect("收尾任务的句柄没留下");
+        let push = body
+            .find("self.retiring.push((token, task));")
+            .expect("收尾任务没登记进 retiring");
+        assert!(spawn < push);
+    }
+
+    /// F401:退出时只交回**等到了**的收尾的凭据。没等到的 = 本机侧 socket 可能
+    /// 还开着,交回去就会在会话还跑着时停 sshd。
+    ///
+    /// 自证会变红:`settle_retiring` 不看结果、一律 `push`。
+    #[tokio::test]
+    async fn exit_only_hands_back_tokens_whose_retirement_finished() {
+        let mut ledger = crate::host_sshd::Ledger::default();
+        let done = ledger.issue(mullion_store::TunnelId(1));
+        let stuck = ledger.issue(mullion_store::TunnelId(2));
+        let finished = tokio::spawn(async {});
+        let pending = tokio::spawn(std::future::pending::<()>());
+        let settled = crate::app::settle_retiring(
+            vec![(stuck, pending), (done, finished)],
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(settled, vec![done]);
+    }
+
+    /// F401:判停 sshd 的另外两个时机。启动时**先读别的实例**再判(否则把别的
+    /// 实例正在用的 sshd 停掉);F338 周期读取**每轮都判**(判在 `if` 块外)。
+    ///
+    /// 自证会变红:启动处删掉 `read_other_tunnels` 那句;或把 tick 里的判定挪进 `if` 块。
+    #[test]
+    fn sshd_is_judged_at_startup_after_reading_others_and_on_every_others_read() {
+        let open = body_of(prod_src(), "fn finish_store_open(");
+        let read = open
+            .find("self.tunnel_others =")
+            .expect("启动时没先读别的实例的隧道");
+        let judge = open
+            .find("self.evaluate_host_sshd();")
+            .expect("启动时没判停 sshd");
+        assert!(read < judge, "启动时先判后读 —— 会停掉别的实例在用的 sshd");
+
+        let tick = body_of(prod_src(), "fn tick_tunnel_others(");
+        let judge = tick
+            .find("self.evaluate_host_sshd();")
+            .expect("F338 周期读取没判停 sshd");
+        let changed = tick
+            .find("if others != self.tunnel_others {")
+            .expect("锚点变了");
+        let changed_block = body_of(&tick[changed..], "if others");
+        assert!(
+            !changed_block.contains("evaluate_host_sshd"),
+            "判停放进了「变了才」的 if 块 —— 崩溃实例留下的 sshd 可能永远不补停"
+        );
+        assert!(judge > changed);
+    }
+
+    /// F401 / T3:没认领过的 sshd 不归我们管,判定只看一眼标记文件就返回,
+    /// 零 SCM 查询(15 秒一轮的 tick 上也一样)。
+    ///
+    /// 自证会变红:把 `if !claimed { return; }` 挪到 `is_running()` 之后。
+    #[test]
+    fn an_unclaimed_sshd_is_judged_without_asking_the_scm() {
+        let body = body_of(prod_src(), "fn evaluate_host_sshd(");
+        let claimed = body.find("is_claimed(").expect("没看认领标记");
+        let bail = body.find("if !claimed {").expect("没认领时没提前返回");
+        let scm = body.find("is_running()").expect("锚点变了");
+        assert!(claimed < bail && bail < scm, "没认领也去查 SCM 了");
     }
 
     /// F401 复核 F-1:Failed 的 release 认的是**本轮**凭据。凭据在 `spawn_tunnel`

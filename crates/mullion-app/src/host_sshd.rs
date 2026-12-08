@@ -75,6 +75,20 @@ pub fn verdict(f: Facts) -> Verdict {
     }
 }
 
+/// F338 读到的别的实例的隧道里,有几条是联动 sshd 且不是 Failed。
+/// `linked` 是本机库里勾了联动的隧道 id 集合(几个实例共用同一个库)。
+pub fn others_live(
+    others: &[mullion_store::OtherTunnel],
+    linked: &std::collections::BTreeSet<TunnelId>,
+) -> usize {
+    others
+        .iter()
+        .filter(|o| {
+            linked.contains(&o.tunnel) && o.state != mullion_store::RemoteTunnelState::Failed
+        })
+        .count()
+}
+
 /// `start_tunnel` 遇到联动隧道时的第一步判定。纯函数。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -345,5 +359,26 @@ mod tests {
         assert!(fault_text(1060).contains("win-setup.ps1"));
         assert!(fault_text(5).contains("win-setup.ps1"));
         assert!(fault_text(1234).contains("1234"));
+    }
+
+    /// 别的实例里只数「联动且未失败」的:没勾联动的、Failed 的都不该挡停 sshd。
+    #[test]
+    fn only_linked_and_not_failed_tunnels_elsewhere_count() {
+        use mullion_store::{OtherTunnel, RemoteTunnelState as S};
+        let o = |id, state| OtherTunnel {
+            tunnel: TunnelId(id),
+            state,
+            pid: 1,
+            started_at: 0,
+            instance: "x".into(),
+        };
+        let linked = [TunnelId(1), TunnelId(2)].into_iter().collect();
+        let others = [
+            o(1, S::Running),
+            o(2, S::Failed),
+            o(3, S::Running),
+            o(1, S::Reconnecting),
+        ];
+        assert_eq!(others_live(&others, &linked), 2);
     }
 }
