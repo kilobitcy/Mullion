@@ -185,6 +185,7 @@ pub fn tunnels_to_stop_on_session_delete(
 /// 库内容会在本实例不知情时变掉:别的实例删了隧道后本实例重读、迁移包导入
 /// 重开库。记录一没,界面上就再也找不到这条隧道的停止入口,而它照样
 /// listen / 照样攥着 sshd 凭据(Ledger 恒 >0、sshd 永不停)。
+/// F402:保留区 id(隐藏隧道)不在库里是常态,由 win_link 自己对账。
 pub fn running_but_gone_from_store(
     running: &[(TunnelId, TunnelState)],
     records: &[TunnelRecord],
@@ -192,6 +193,7 @@ pub fn running_but_gone_from_store(
     running
         .iter()
         .map(|(id, _)| *id)
+        .filter(|id| !id.is_hidden())
         .filter(|id| !records.iter().any(|r| r.id == *id))
         .collect()
 }
@@ -1015,6 +1017,22 @@ mod tests {
             running_but_gone_from_store(&running, &[]),
             vec![TunnelId(1), TunnelId(3)],
             "库整个空了(导入了一份没有隧道的包)= 全停"
+        );
+    }
+
+    #[test]
+    fn a_hidden_tunnel_is_never_reported_as_gone_from_the_store() {
+        let hidden = TunnelId::hidden_for("u@h:22");
+        let running = vec![
+            (TunnelId(1), TunnelState::Running),
+            (TunnelId(2), TunnelState::Running),
+            (hidden, TunnelState::Running),
+        ];
+        let records = vec![auto_rec(1, false)];
+        assert_eq!(
+            running_but_gone_from_store(&running, &records),
+            vec![TunnelId(2)],
+            "库里没有的普通隧道要报,隐藏隧道不能报"
         );
     }
 
