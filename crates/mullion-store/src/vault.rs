@@ -4472,4 +4472,21 @@ has_passphrase = false
         v.move_session(a, None, Some(b)).unwrap();
         assert_eq!(v.get(a).unwrap().modified_at, before);
     }
+
+    /// F402:`TunnelId` 最高位为 1 的保留区(隐藏隧道)不可能经 sessions.toml 进库。
+    /// TOML 整数是 i64,2^63 起装不下;迁移包/云备份导入走同一个解析,同样进不来。
+    /// 若有人把 id 改成字符串或 u128 存储,这条会红,提醒他补「拒收保留区」的显式检查。
+    #[test]
+    fn a_tunnel_id_in_the_hidden_space_cannot_be_loaded_from_toml() {
+        let doc = |id: &str| {
+            format!(
+                "schema_version = 99\n[[tunnel]]\nid = {id}\nsession_id = 1\nlisten_port = 1\nkind = \"dynamic\"\n"
+            )
+        };
+        // 对照:同一份文档用普通 id 必须能解析,否则下面的失败可能另有原因(假绿)
+        let ok = toml::from_str::<SessionsFile>(&doc("1")).expect("普通 id 应能解析");
+        assert_eq!(ok.tunnel.len(), 1);
+        // 2^63:i64 装不下的最小值
+        assert!(toml::from_str::<SessionsFile>(&doc("9223372036854775808")).is_err());
+    }
 }
