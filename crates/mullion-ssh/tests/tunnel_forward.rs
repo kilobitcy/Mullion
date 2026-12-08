@@ -100,6 +100,9 @@ impl Handler for FwdHandler {
             if s.read_exact(&mut buf).await.is_ok() {
                 *echoed.lock().unwrap() = buf.to_vec();
             }
+            // F401:回连通道保持打开(模拟 sshd 会话还在跑命令),否则 `s` 一 drop 就关通道,
+            // 本机侧会因对端先关而断开,盖掉「停隧道时本机侧是否被切断」这个判据。
+            tokio::time::sleep(Duration::from_secs(30)).await;
         });
         Ok(true)
     }
@@ -163,6 +166,77 @@ async fn spawn_tcp_echo() -> std::net::SocketAddr {
                 }
             });
         }
+    });
+    addr
+}
+
+/// 夹在客户端和假 sshd 之间的 TCP 代理。`frozen` 置位后两个方向都不再搬字节、
+/// 也不关 socket —— 模拟高延迟代理链路「半死」:TCP 还连着,但什么都不回。
+async fn spawn_freezable_proxy(
+    upstream: std::net::SocketAddr,
+    frozen: Arc<std::sync::atomic::AtomicBool>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = TcpStream::connect(upstream).await else {
+                return;
+            };
+            let (cr, cw) = client.into_split();
+            let (sr, sw) = server.into_split();
+            for (mut r, mut w) in [(cr, sw), (sr, cw)].map(|(r, w)| {
+                (
+                    Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                    Box::new(w) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                )
+            }) {
+                let frozen = frozen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = match r.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        // 冻结后把读到的字节扣下,永远不转发(半死链路)
+                        while frozen.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        if w.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    addr
+}
+
+/// 本机目标:接受一个连接后一直读,读到 EOF 就置位 `closed`。
+/// 它代表 Windows 上的 sshd —— `closed` 置位 = sshd 看到断连 = 看门狗会清树。
+async fn spawn_eof_sensing_target(
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    accepted: Arc<std::sync::atomic::AtomicBool>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut buf = [0u8; 1024];
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            }
+        }
+        closed.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     addr
 }
@@ -455,5 +529,104 @@ async fn dynamic_forward_answers_udp_associate_with_a_refusal_not_silence() {
         rep[1], 0x07,
         "必须回「命令不支持」,实际 REP={:#04x}",
         rep[1]
+    );
+}
+
+/// F401:停隧道 = 收回执行权。链路半死时 `cancel_remote_forward`/`disconnect`
+/// 收不到应答;如果逐连接搬运任务还握着本机 socket,Windows 上的 sshd 看不到
+/// 断连,正在跑的命令就继续跑。
+///
+/// 自证会变红:把 `serve_remote` 里的 `JoinSet` 换回裸 `tokio::spawn`,
+/// `closed` 永远等不到。
+#[tokio::test]
+async fn stopping_a_remote_forward_on_a_frozen_link_still_closes_the_local_side() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let closed = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicBool::new(false));
+    let target = spawn_eof_sensing_target(closed.clone(), accepted.clone()).await;
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed.clone()).await;
+    let frozen = Arc::new(AtomicBool::new(false));
+    let proxy = spawn_freezable_proxy(sshd, frozen.clone()).await;
+    let (_seen, on_state) = sink();
+
+    let handle = spawn_tunnel(
+        Forward::Remote {
+            bind: "127.0.0.1",
+            port: 18081,
+            target: ("127.0.0.1".into(), target.port()),
+            on_target: Arc::new(|_| {}),
+        },
+        dial_to(proxy),
+        on_state,
+    );
+    assert!(
+        wait_for(|| accepted.load(Ordering::SeqCst)).await,
+        "回连没接上本机目标"
+    );
+    assert!(
+        wait_for(|| !echoed.lock().unwrap().is_empty()).await,
+        "回连没通"
+    );
+
+    assert!(
+        !closed.load(Ordering::SeqCst),
+        "停止之前本机侧就已断开,判据无效"
+    );
+
+    frozen.store(true, Ordering::SeqCst);
+    handle.stop();
+    let t0 = std::time::Instant::now();
+    while !closed.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "链路半死时停隧道,本机目标 2 秒内没看到断连 —— Windows 上的命令会继续跑"
+    );
+}
+
+/// F401:收尾任务靠 `stop_and_wait` 判断「隧道真断了」再停 sshd。链路半死时
+/// 它不能无限等,否则 sshd 永远停不掉。
+#[tokio::test]
+async fn stop_and_wait_returns_within_its_limit_on_a_frozen_link() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let echo = spawn_tcp_echo().await;
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed.clone()).await;
+    let frozen = Arc::new(AtomicBool::new(false));
+    let proxy = spawn_freezable_proxy(sshd, frozen.clone()).await;
+    let (seen, on_state) = sink();
+    let mut handle = spawn_tunnel(
+        Forward::Remote {
+            bind: "127.0.0.1",
+            port: 18082,
+            target: ("127.0.0.1".into(), echo.port()),
+            on_target: Arc::new(|_| {}),
+        },
+        dial_to(proxy),
+        on_state,
+    );
+    let running = {
+        let s = seen.clone();
+        move || {
+            s.lock()
+                .unwrap()
+                .iter()
+                .any(|x| matches!(x, TunnelState::Running))
+        }
+    };
+    assert!(wait_for(running).await);
+    frozen.store(true, Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    handle.stop_and_wait(Duration::from_secs(2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "stop_and_wait 超过上限仍未返回: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        handle.is_finished(),
+        "返回时监管任务必须已经结束(正常退出或被 abort)"
     );
 }

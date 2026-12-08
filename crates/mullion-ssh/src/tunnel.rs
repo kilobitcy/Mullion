@@ -253,7 +253,20 @@ async fn serve_remote(
 ) -> ConnectError {
     // 每次(重)连一条新的:重连之后的第一次失败要重新报。
     let latch = Arc::new(TargetLatch::default());
-    while let Some(f) = rx.recv().await {
+    // F401:逐连接任务归这个 future 所有。监管循环的 `select!` 一选到停止/断线,
+    // 本 future 就被 drop,JoinSet 随之 abort 全部搬运任务 —— 本机侧 socket 立即关闭,
+    // 不等 `cancel_remote_forward`/`disconnect` 的网络应答(半死链路上那两个可能永远不回)。
+    // 原先是裸 `tokio::spawn` + 每个任务各攥一份 `Arc<conn>`,停止后照样搬运。
+    let mut pumps = tokio::task::JoinSet::new();
+    loop {
+        let f = tokio::select! {
+            f = rx.recv() => match f {
+                Some(f) => f,
+                None => break,
+            },
+            // 回收已结束的任务,免得长跑的隧道把结果堆在 JoinSet 里
+            Some(_) = pumps.join_next(), if !pumps.is_empty() => continue,
+        };
         // `into_stream()` 包的是 `ChannelCloseOnDrop`,流一 Drop 就发
         // CHANNEL_CLOSE —— 下面那条「连不上就 drop」的路径靠的就是它,
         // 别改成手工搬运(ADR-009 不变量 3)。
@@ -261,7 +274,7 @@ async fn serve_remote(
         let target = target.clone();
         let keepalive = conn.clone();
         let (latch, on_target) = (latch.clone(), on_target.clone());
-        tokio::spawn(async move {
+        pumps.spawn(async move {
             match tokio::net::TcpStream::connect((target.0.as_str(), target.1)).await {
                 Ok(sock) => {
                     if let Some(report) = latch.observe(None) {
@@ -389,6 +402,21 @@ impl TunnelHandle {
     /// 对端堆半开连接。
     pub fn stop(&self) {
         let _ = self.stop.send(true);
+    }
+
+    /// F401:发停止信号并等监管任务结束,超过 `limit` 就 abort。
+    /// 返回 `true` = 任务自己正常结束,`false` = 被 abort。两种情况下本机侧
+    /// socket 都已关闭(逐连接任务在 `serve_remote` 的 JoinSet 里,随 future 一起 drop)。
+    pub async fn stop_and_wait(&mut self, limit: Duration) -> bool {
+        let _ = self.stop.send(true);
+        match tokio::time::timeout(limit, &mut self.task).await {
+            Ok(_) => true,
+            Err(_) => {
+                self.task.abort();
+                let _ = (&mut self.task).await; // 等 abort 落地
+                false
+            }
+        }
     }
 
     /// 监管任务是否已经结束(测试与诊断用)。
@@ -533,10 +561,15 @@ pub fn spawn_tunnel(forward: Forward, dial: TunnelDial, on_state: StateSink) -> 
             };
             // 撤销远端侦听。不撤的话远端会一直占着那个端口,下次重连请求
             // 同一端口时会撞上自己上一轮留下的侦听。
+            // F401:两步都要网络应答,半死链路上会无限挂住,停止就永远完不成。
+            // 本机侧 socket 此时已经随 JoinSet 关掉了,这里超时只影响远端侦听的清理。
+            const TEARDOWN_STEP: Duration = Duration::from_secs(3);
             if let Forward::Remote { bind, port, .. } = &forward {
-                conn.cancel_remote_forward(bind, *port).await;
+                let _ =
+                    tokio::time::timeout(TEARDOWN_STEP, conn.cancel_remote_forward(bind, *port))
+                        .await;
             }
-            conn.disconnect().await;
+            let _ = tokio::time::timeout(TEARDOWN_STEP, conn.disconnect()).await;
             let Some(e) = death else {
                 on_state(TunnelState::Stopped);
                 return;
