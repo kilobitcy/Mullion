@@ -329,15 +329,21 @@ pub struct SetupParams {
     pub authorize_only: bool,
 }
 
-/// 把参数以 `$PubKey='..'; $NodeTag='..'; ...` 的形式前置到脚本正文,得到要编码的完整脚本。
-/// 值先过各自的校验(都不含单引号),所以单引号字面量里无需转义。
+/// 把参数以 `$PubKey='..'; $NodeTag='..'; ...` 的形式前置,脚本正文包成 `& { <正文> } -PubKey $PubKey ...`
+/// 调用,得到要编码的完整脚本。值先过各自的校验(都不含单引号),所以单引号字面量里无需转义。
+///
+/// 为什么包一层:`win-setup.ps1` 以 `param(...)` 开头(手工 `-File` 用法要它),而 param 块只能是
+/// 脚本块的第一条语句,直接接在赋值语句后面不成立;包成脚本块再按参数调用,两种用法共用同一份正文。
+/// 正文开头的 UTF-8 BOM(`include_str!` 会带上)要剥掉:它进了脚本块中间就不再是 BOM,而是一个怪字符。
 #[cfg_attr(not(test), allow(dead_code))] // C2 接入
 pub fn elevated_script(p: &SetupParams, body: &str) -> Result<String, SetupParamError> {
     let pubkey = validate_pubkey(&p.pubkey).map_err(SetupParamError::BadPubkey)?;
     let tag = validate_node_tag(&p.node_tag)?;
     let sid = validate_sid(&p.grant_sid)?;
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     Ok(format!(
-        "$PubKey='{pubkey}'; $NodeTag='{tag}'; $GrantSid='{sid}'; $AuthorizeOnly=${}\n{body}",
+        "$PubKey='{pubkey}'; $NodeTag='{tag}'; $GrantSid='{sid}'; $AuthorizeOnly=${}\n\
+         & {{\n{body}\n}} -PubKey $PubKey -NodeTag $NodeTag -GrantSid $GrantSid -AuthorizeOnly:$AuthorizeOnly\n",
         p.authorize_only
     ))
 }
@@ -784,7 +790,13 @@ mod tests {
         assert!(s.starts_with(&format!(
             "$PubKey='{HOST_PUB}'; $NodeTag='0123abcd'; $GrantSid='S-1-5-21-1-2-3-1001'; $AuthorizeOnly=$true\n"
         )));
-        assert!(s.ends_with("# body"));
+        assert!(s.ends_with(
+            "\n& {\n# body\n} -PubKey $PubKey -NodeTag $NodeTag -GrantSid $GrantSid -AuthorizeOnly:$AuthorizeOnly\n"
+        ));
+        // include_str! 读进来的 BOM 不得进到脚本块中间
+        let with_bom = elevated_script(&sample(), "\u{feff}# body").unwrap();
+        assert!(!with_bom.contains('\u{feff}'));
+        assert!(with_bom.contains("& {\n# body\n}"));
         assert!(elevated_script(&sample(), "")
             .unwrap()
             .contains("$AuthorizeOnly=$false"));
