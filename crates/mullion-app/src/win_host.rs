@@ -66,6 +66,39 @@ pub fn parse_whoami_sid(csv: &str) -> Result<String, String> {
         .map_err(|_| "无法识别当前 Windows 用户的 SID".to_string())
 }
 
+/// 提权/辅助进程用到的系统工具。一律按 System32 绝对路径启动,不走 PATH/当前目录搜索
+/// (防同名 exe 劫持;`runas` 提权时劫持即拿到管理员)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysTool {
+    Whoami,
+    PowerShell,
+}
+
+/// 由 `%SystemRoot%` 得 System32 目录。缺失、空、或不是 `X:\…` / `\\…` 形式的绝对路径 → None
+/// (调用方改用 `GetSystemDirectoryW`,再不行就报错 —— **绝不回退成裸名**)。
+/// 用字符串拼 `\`,两平台结果一致,Linux 上可测。
+pub fn system32_from_root(root: Option<&str>) -> Option<String> {
+    let r = root?.trim_end_matches(['\\', '/']);
+    let b = r.as_bytes();
+    let drive_abs = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let unc = r.starts_with(r"\\");
+    // `C:` 本身被 trim 成两字节时也不算(`C:\` 去尾斜杠后剩 `C:`)
+    let bare_drive = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    if !(drive_abs || unc || bare_drive) || r.split('\\').any(|s| s == "..") {
+        return None;
+    }
+    Some(format!(r"{r}\System32"))
+}
+
+/// System32 目录下某个工具的绝对路径。
+pub fn sys_tool_path(system32: &str, tool: SysTool) -> String {
+    let rel = match tool {
+        SysTool::Whoami => "whoami.exe",
+        SysTool::PowerShell => r"WindowsPowerShell\v1.0\powershell.exe",
+    };
+    format!(r"{}\{rel}", system32.trim_end_matches(['\\', '/']))
+}
+
 /// `sshd_config` 里是否有 Mullion 装配标记。
 pub fn sshd_config_has_marker(text: &str) -> bool {
     text.contains("# mullion-win BEGIN")
@@ -97,6 +130,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -170,8 +204,26 @@ mod imp {
         })
     }
 
+    /// System32 目录:先 `%SystemRoot%`,读不到/不合法再问 `GetSystemDirectoryW`;都不行就报错。
+    fn system32_dir() -> Result<String, String> {
+        let env = std::env::var("SystemRoot").ok();
+        if let Some(d) = system32_from_root(env.as_deref()) {
+            return Ok(d);
+        }
+        let mut buf = [0u16; 260];
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return Err("找不到 Windows 系统目录".into());
+        }
+        Ok(String::from_utf16_lossy(&buf[..n]))
+    }
+
+    fn sys_tool(tool: SysTool) -> Result<String, String> {
+        Ok(sys_tool_path(&system32_dir()?, tool))
+    }
+
     fn current_sid() -> Result<String, String> {
-        let out = Command::new("whoami")
+        let out = Command::new(sys_tool(SysTool::Whoami)?)
             .args(["/user", "/fo", "csv", "/nh"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -182,7 +234,7 @@ mod imp {
     /// 弹 UAC 跑脚本并等它结束,返回退出码。
     fn run_elevated(args: &str) -> Result<u32, String> {
         let verb = wide("runas");
-        let file = wide("powershell.exe");
+        let file = wide(&sys_tool(SysTool::PowerShell)?);
         let params = wide(args);
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -261,7 +313,7 @@ mod imp {
         if helpers_up_to_date(stored.as_deref().map(str::trim), &current, dll.exists()) {
             return Ok(());
         }
-        let mut child = Command::new("powershell.exe")
+        let mut child = Command::new(sys_tool(SysTool::PowerShell)?)
             .args(compile_ps_args(&cs, &dll))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -370,6 +422,31 @@ mod tests {
         assert!(parse_whoami_sid("").is_err());
         assert!(parse_whoami_sid("\"a\",\"not-a-sid\"").is_err());
         assert!(parse_whoami_sid("\"a\",\"S-1-5-21'; calc\"").is_err());
+    }
+
+    #[test]
+    fn system_tools_are_absolute_paths_under_system32() {
+        let sys = system32_from_root(Some(r"C:\Windows")).unwrap();
+        assert_eq!(sys, r"C:\Windows\System32");
+        // 末尾带反斜杠不得叠出 `\\`
+        assert_eq!(
+            system32_from_root(Some(r"D:\WinNT\")).unwrap(),
+            r"D:\WinNT\System32"
+        );
+        assert_eq!(
+            sys_tool_path(&sys, SysTool::Whoami),
+            r"C:\Windows\System32\whoami.exe"
+        );
+        assert_eq!(
+            sys_tool_path(&sys, SysTool::PowerShell),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        // 缺失/空/相对 → None(调用方改走 GetSystemDirectoryW 或报错),绝不回退成裸名
+        assert_eq!(system32_from_root(None), None);
+        assert_eq!(system32_from_root(Some("")), None);
+        assert_eq!(system32_from_root(Some("Windows")), None);
+        assert_eq!(system32_from_root(Some(r"..\x")), None);
+        assert_eq!(system32_from_root(Some(r"C:Windows")), None);
     }
 
     #[test]
