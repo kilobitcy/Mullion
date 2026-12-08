@@ -13918,13 +13918,26 @@ impl App {
         id: mullion_store::TunnelId,
         mode: crate::tunnels::StartMode,
     ) -> Result<(), String> {
-        use mullion_store::TunnelKind;
         let Some(store) = self.store.as_ref() else {
             return Ok(());
         };
         let Some(rec) = store.tunnels().iter().find(|t| t.id == id).cloned() else {
             return Ok(());
         };
+        self.start_tunnel_with(rec, mode, mullion_ssh::tunnel::TunnelOpts::default())
+    }
+
+    /// F402:`start_tunnel` 的核心,库内隧道与隐藏隧道共用。`rec` 不要求在库里
+    /// (但 `rec.session_id` 必须能在库里解析)。语义见 `start_tunnel`。
+    fn start_tunnel_with(
+        &mut self,
+        rec: mullion_store::TunnelRecord,
+        mode: crate::tunnels::StartMode,
+        opts: mullion_ssh::tunnel::TunnelOpts,
+    ) -> Result<(), String> {
+        use mullion_store::TunnelKind;
+        let id = rec.id;
+        let store = self.store.as_ref().ok_or("库未打开")?;
         // 隧道**独占**自己的 SSH 连接(ADR-010),所以这里跟点「连接」走的是
         // 同一个 `ssh_config_for` —— 代理、跳板链一并解析,悬垂引用直接报错。
         let cfg = store
@@ -14060,7 +14073,7 @@ impl App {
             // `spawn_tunnel` 内部是 `tokio::spawn`,要 runtime 上下文;
             // GUI 线程不在 runtime 里,得显式进去一趟。
             let _guard = self._runtime.enter();
-            mullion_ssh::tunnel::spawn_tunnel(
+            mullion_ssh::tunnel::spawn_tunnel_with(
                 forward,
                 mullion_ssh::tunnel::TunnelDial {
                     cfg,
@@ -14068,6 +14081,7 @@ impl App {
                     retry_policy: retry,
                 },
                 sink,
+                opts,
             )
         };
         // F401:同 id 的旧隧道交回来了 —— 照样走收尾,凭据不能丢。
@@ -20471,7 +20485,7 @@ mod tests {
     #[test]
     fn the_auto_path_dials_with_trusted_only_first_policy() {
         let src = strip_comments(prod_src());
-        let st = body_of(&src, "fn start_tunnel(");
+        let st = body_of(&src, "fn start_tunnel_with(");
         let auto_arm = &st[st.find("if auto {").expect("首连策略没按模式分")..];
         let trusted = auto_arm.find("TrustedOnlyPolicy::new(").unwrap();
         let prompting = auto_arm.find("PromptingPolicy::new(").unwrap();
@@ -27751,13 +27765,13 @@ mod tests {
     #[test]
     fn failed_releases_the_token_of_its_own_round() {
         let src = strip_comments(prod_src());
-        let st = body_of(&src, "fn start_tunnel(");
+        let st = body_of(&src, "fn start_tunnel_with(");
         let sink = st
             .find("let sink: mullion_ssh::tunnel::StateSink")
             .expect("找不到状态 sink");
         let spawn = st
-            .find("mullion_ssh::tunnel::spawn_tunnel(")
-            .expect("找不到 spawn_tunnel");
+            .find("mullion_ssh::tunnel::spawn_tunnel_with(")
+            .expect("找不到 spawn_tunnel_with");
         let sink_body = &st[sink..spawn];
         assert!(
             sink_body.contains("crate::tunnels::token_to_release(&state, token)")
@@ -27802,10 +27816,10 @@ mod tests {
     #[test]
     fn the_host_sshd_gate_runs_after_every_fallible_step_and_before_the_sink() {
         let src = strip_comments(prod_src());
-        let st = body_of(&src, "fn start_tunnel(");
+        let st = body_of(&src, "fn start_tunnel_with(");
         let pos = |needle: &str| {
             st.find(needle)
-                .unwrap_or_else(|| panic!("start_tunnel 里找不到「{needle}」"))
+                .unwrap_or_else(|| panic!("start_tunnel_with 里找不到「{needle}」"))
         };
         let gate = pos("crate::host_sshd::gate(auto, consented)");
         let start = pos("crate::host_sshd::start()?");
@@ -27842,6 +27856,22 @@ mod tests {
         assert!(
             !tail.contains("return") && !tail.contains(")?"),
             "issue 之后还有提前返回的路径,token 会泄漏"
+        );
+    }
+
+    /// F402:`start_tunnel` 是薄壳,只查库、转交核心;闸/sink/spawn 都在
+    /// `start_tunnel_with`(上面几条守护钉的是核心)。薄壳里若长出 spawn,
+    /// 隐藏隧道走核心时就会绕过那条路径上的任何改动。
+    ///
+    /// 自证会变红:在薄壳里加一句 `spawn_tunnel(`;或去掉对核心的调用。
+    #[test]
+    fn start_tunnel_is_a_thin_shell_over_start_tunnel_with() {
+        let src = strip_comments(prod_src());
+        let shell = body_of(&src, "fn start_tunnel(");
+        assert!(!shell.contains("spawn_tunnel"), "薄壳里出现了 spawn");
+        assert!(
+            shell.contains("self.start_tunnel_with("),
+            "薄壳没有转交核心"
         );
     }
 
