@@ -335,6 +335,17 @@ pub fn indicator(
     })
 }
 
+/// F402:喂给 [`indicator`] 的本窗口状态 —— 剔掉隐藏隧道(Windows 连接)。
+/// 它们在运行表里、也照常经 F338 发布(跨实例发现),但不是用户配的「隧道」:
+/// 计进来的话分子会超过分母(`隧道 2/1`),它断开时整格还会变红。
+pub fn indicator_states(snapshot: &[(TunnelId, TunnelState)]) -> Vec<TunnelState> {
+    snapshot
+        .iter()
+        .filter(|(id, _)| !id.is_hidden())
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
 /// F369:别的窗口里**在跑**、而本窗口没有的已配置隧道条数(指示器的分子补项)。
 /// 本窗口有这条就以本窗口为准(同 F338 列表行);库里没有的(残留上报)不算。
 pub fn elsewhere_running(
@@ -1033,6 +1044,44 @@ mod tests {
             running_but_gone_from_store(&running, &records),
             vec![TunnelId(2)],
             "库里没有的普通隧道要报,隐藏隧道不能报"
+        );
+    }
+
+    /// F402:隐藏隧道在运行表里时,状态栏读数不变(连它断了也不变红)。
+    ///
+    /// 自证会变红:去掉 `indicator_states` 里的 `!id.is_hidden()`。
+    #[test]
+    fn a_hidden_tunnel_in_the_running_table_does_not_change_the_status_bar() {
+        let hidden = TunnelId::hidden_for("u@h:22");
+        let plain = vec![(TunnelId(1), TunnelState::Running)];
+        let mut with_hidden = plain.clone();
+        with_hidden.push((hidden, TunnelState::Running));
+        let before = indicator(&indicator_states(&plain), 1, 0, 0);
+        assert_eq!(indicator(&indicator_states(&with_hidden), 1, 0, 0), before);
+        with_hidden[1].1 = TunnelState::Failed("断了".into());
+        assert_eq!(
+            indicator(&indicator_states(&with_hidden), 1, 0, 0),
+            before,
+            "Windows 连接断开不该把隧道格染红"
+        );
+        assert_eq!(before.unwrap().text, "隧道 1/1");
+    }
+
+    /// F402:隐藏隧道照常发布(带联动位原样),别的实例才看得见同一节点已有连接。
+    #[test]
+    fn a_hidden_tunnel_is_still_published_for_other_instances() {
+        use mullion_store::RemoteTunnelState as R;
+        let hidden = TunnelId::hidden_for("u@h:22");
+        let snap = vec![
+            (TunnelId(1), TunnelState::Running),
+            (hidden, TunnelState::Running),
+        ];
+        assert_eq!(
+            publishable(&snap, |_| false),
+            vec![
+                (TunnelId(1), R::Running, false),
+                (hidden, R::Running, false)
+            ]
         );
     }
 

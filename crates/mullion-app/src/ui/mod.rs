@@ -1077,8 +1077,7 @@ pub fn build_ui(
     // 输入就在手边、纯函数、隧道条数是个位数,不构成陷阱 T3 那类每帧重算。
     // F369:分子补上别的窗口在跑的;F368:带上自动拉起没起来的条数。
     let tunnel_indicator = {
-        let states: Vec<mullion_ssh::tunnel::TunnelState> =
-            frame.tunnel_states.iter().map(|(_, s)| s.clone()).collect();
+        let states = crate::tunnels::indicator_states(frame.tunnel_states);
         crate::tunnels::indicator(
             &states,
             frame.tunnels.len(),
