@@ -2812,6 +2812,9 @@ pub struct App {
     /// F111/F114:已启动的隧道。**必须挂在 `App` 上** —— `TunnelHandle` 一
     /// Drop 就停隧道,放进临时变量等于隧道刚起来就被停掉。
     tunnels: crate::tunnels::TunnelRuntime,
+    /// F402:各节点的 Windows 连接(隐藏隧道 + 已连接 pane 集合)。只决定「该不该停」,
+    /// 停一律走 `win_link_stop` → `stop_tunnel`。
+    win_links: crate::win_link::WinLinks,
     /// 运行中的远程转发里,本机目标此刻连不上的那些(隧道行改黄并写明)。
     tunnel_target_faults: crate::tunnels::TargetFaults,
     /// F6/设计 D23:用户想把键盘焦点放在哪一侧(终端 / 文件面板)。**只是意愿,
@@ -3595,6 +3598,7 @@ impl App {
             project_others: Vec::new(),
             launcher_history: None,
             tunnels: Default::default(),
+            win_links: Default::default(),
             tunnel_target_faults: Default::default(),
             focus: shell::input_route::Focus::default(),
             // F56:默认 4 条并发。可配 UI 是 D2-c 的欠账,先按设计定的默认值走。
@@ -3636,6 +3640,7 @@ impl App {
             self.cancel_transfers_of(tab.content.generation());
             // F332:它的粘贴批次也作废(输入行没了,不回填也不该再报「没回填」)。
             self.paste_batches.drop_generation(tab.content.generation());
+            self.win_link_tab_gone(&tab);
             wind_down(tab);
         }
     }
@@ -4696,21 +4701,26 @@ impl App {
     ///
     /// 库没打开(解锁框开着 / 导入后重开失败)时不对账:不知道库里有什么,
     /// 不能据此停隧道。
+    ///
+    /// F402:库对账之后再做 `win_link` 的对账(隐藏隧道不在库里,库对账豁免了它们)。
+    /// 后者不看库开没开:判据全在运行表与 `WinLinks`(内存)里。
     fn stop_tunnels_gone_from_store(&mut self) {
         let Some(store) = self.store.as_ref() else {
+            self.reconcile_win_links();
             return;
         };
         let gone =
             crate::tunnels::running_but_gone_from_store(&self.tunnels.snapshot(), store.tunnels());
-        if gone.is_empty() {
-            return;
-        }
+        let any = !gone.is_empty();
         for id in gone {
             log::info!(target: "mullion", "隧道 {} 的记录已不在库里,停掉它", id.0);
             self.forget_tunnel_autostart(id);
             self.stop_tunnel(id);
         }
-        self.publish_tunnel_state(false);
+        if any {
+            self.publish_tunnel_state(false);
+        }
+        self.reconcile_win_links();
     }
 
     /// F338:隧道页看得见时,下一次读别的实例状态的时刻。
@@ -4909,6 +4919,7 @@ impl App {
         if let Some(old) = self.tabs.replace(id, title, content) {
             // 占位标签没有连接、没有 sftp task,`wind_down` 对它是空操作;
             // 照样调是为了「所有被丢弃的标签都过收口」这条不留缺口。
+            self.win_link_tab_gone(&old);
             wind_down(old);
         }
         // 跟 `open` 对齐:连上之后焦点落到这个标签。`spawn_fresh_panes`
@@ -5082,14 +5093,16 @@ impl App {
                 dialing: false,
             }),
         );
-        wind_down(Tab {
+        let old_tab = Tab {
             id: tab_id,
             title: String::new(),
             session_id: Some(session_id),
             title_override: None,
             color_override: None,
             content: old_content,
-        });
+        };
+        self.win_link_tab_gone(&old_tab);
+        wind_down(old_tab);
         // F258:这是用户按下的「重连」按钮,当帧动作。
         let _ = self.reconnect_tab(tab_id, true);
     }
@@ -5917,7 +5930,7 @@ impl App {
         // `self.ui`/`self.spawn_fresh_panes` 都要 `&mut self`,不能跟它同时活着。
         enum Outcome {
             Noop,
-            Closed,
+            Closed { generation: u64, id: PaneId },
             Opened { id: PaneId, missing_cwd: bool },
         }
         let outcome = {
@@ -5927,7 +5940,10 @@ impl App {
             match t.ws.drawer_toggle() {
                 crate::shell::workspace::DrawerToggle::Close(id) => {
                     if t.ws.close_drawer(id) {
-                        Outcome::Closed
+                        Outcome::Closed {
+                            generation: t.ws.generation(),
+                            id,
+                        }
                     } else {
                         Outcome::Noop
                     }
@@ -5948,7 +5964,9 @@ impl App {
         };
         match outcome {
             Outcome::Noop => {}
-            Outcome::Closed => {
+            Outcome::Closed { generation, id } => {
+                // F402:抽屉也是连着节点的 pane,可能在 Windows 连接的集合里。
+                self.win_link_leave(generation, &[id]);
                 mark_ui_dirty!(self.ui_dirty);
             }
             Outcome::Opened { id, missing_cwd } => {
@@ -11064,6 +11082,8 @@ impl App {
         let now = self.now_ms();
         // F337-a:全部标签都泵,只有活动标签的收口决定要不要出帧。
         let flushed = pump_all_tabs(&mut self.tabs, now, Instant::now());
+        // F402:泵里 rx 关闭会把 pane 翻成 Reconnecting/Disconnected —— 它们离开 Windows 连接。
+        self.win_link_sweep();
         // F337:结算待办。**必须在泵(含同步块收口)之后** —— 同步块里的铃
         // 收口时才进 `Term`(复核 C2)。最小化态这里是唯一会跑的地方(`Wake`)。
         let settled = settle_attention_of(&mut self.tabs, self.window_focused);
@@ -12144,6 +12164,8 @@ impl App {
             return;
         };
         if place_dead_pane_of(ws, pane, generation, scrollback, msg) {
+            // F402:摆成 Disconnected = 不再已连接(拨号途中降级的那块原本可能是 Live)。
+            self.win_link_leave(generation, &[pane]);
             mark_ui_dirty!(self.ui_dirty);
         }
     }
@@ -12171,9 +12193,12 @@ impl App {
         // `active_term_mut()` 借走 `self` **之前**取出来。`None` = 窗口还没建
         // 起来,那时候不存在「键盘在谁手里」这个问题。
         let egui_ctx = self.active.as_ref().map(|a| a.egui_ctx.clone());
+        // F402:预设减屏 / 标题条 × 会关掉 pane(连同级联的抽屉),改树前记名册。
+        let before = self.active_ws().map(win_pane_roster);
         if let Some(t) = self.active_term_mut() {
             if let Some(fresh) = apply_layout_actions(&mut t.ws, egui_ctx.as_ref(), actions) {
                 mark_ui_dirty!(self.ui_dirty);
+                self.win_link_leave_vanished(before);
                 self.spawn_fresh_panes(fresh, focus_host_ix);
             }
         }
@@ -12917,6 +12942,8 @@ impl App {
             }
         }
         if let Some(sink) = attached {
+            // F402:换节点 = 从旧节点的 Windows 连接里移出,不加入新节点(没有加入入口)。
+            self.win_link_leave(generation, &[pane]);
             // F160/F161:换节点作废这块 pane 原来的 attach 意图 —— 必须在
             // `on_pane_ready` 之前调用,否则 `take_attach_intent` 会拿旧机器
             // 的会话名顶掉这里刚为新机器算好的 `pending.plan`(见
@@ -13007,6 +13034,8 @@ impl App {
             .retain(|(g, h, _)| !(*g == generation && *h == host_ix));
         let mut attached: Vec<(PaneId, Arc<mullion_ssh::session::SshSession>)> = Vec::new();
         let mut template = None;
+        // F402:没赶上这次拨号、被置回 Reconnecting 的 pane —— 借用外离开 Windows 连接。
+        let mut strays: Vec<PaneId> = Vec::new();
         if let Some(t) = self
             .tabs
             .by_generation_mut(generation)
@@ -13089,6 +13118,7 @@ impl App {
                     if let Some(p) = t.ws.pane_mut(id) {
                         p.status = crate::shell::workspace::PaneStatus::Reconnecting;
                     }
+                    strays.push(id);
                     log::info!(
                         target: "mullion",
                         "重连:pane {} 没赶上这次拨号,补一次重连",
@@ -13162,6 +13192,7 @@ impl App {
             }
             template = t.automation_template.clone();
         }
+        self.win_link_leave(generation, &strays);
         // 借用外:上面 abort 掉的传输 worker 不会再发 `TransferDone`,
         // 队列里那几条会永久停在 `Running`,而 `take_runnable` 按
         // `Running` 数占并发名额(默认 4)—— 断几次线就把全局传输堵死。
@@ -13791,6 +13822,140 @@ impl App {
         }
     }
 
+    /// F402:开启节点的 Windows 连接的隧道部分(C 阶段在装配完成后调用)。
+    ///
+    /// 记录在内存里合成、不进库:`-R` 远端 `port` → 本机 `127.0.0.1:22`,仅回环。
+    /// 不联动 sshd(`link_host_sshd: false`):联动的隧道在 `Auto` 下被 F401 的闸拒掉,
+    /// 本机 sshd 的装配与启停归 C 阶段。`Auto` = 只信已知主机,不弹 TOFU(节点已连过)。
+    /// 断即终止(`end_on_disconnect`):断了报 `Failed`,不重拨、重连后不恢复。
+    #[allow(dead_code)] // C 阶段接入(开启流程第 6 步)
+    fn win_link_open_tunnel(
+        &mut self,
+        node: &str,
+        session_id: SessionId,
+        port: u16,
+    ) -> Result<(), String> {
+        let rec = mullion_store::TunnelRecord {
+            id: mullion_store::TunnelId::hidden_for(node),
+            session_id,
+            listen_port: port,
+            name: String::new(),
+            note: String::new(),
+            autostart: false,
+            kind: mullion_store::TunnelKind::Remote {
+                target_host: "127.0.0.1".into(),
+                target_port: 22,
+                expose: false,
+                link_host_sshd: false,
+            },
+        };
+        self.start_tunnel_with(
+            rec,
+            crate::tunnels::StartMode::Auto,
+            mullion_ssh::tunnel::TunnelOpts {
+                end_on_disconnect: true,
+            },
+        )
+    }
+
+    /// F402:**唯一**的「关 Windows 连接」漏斗:停隧道(经 `stop_tunnel`)+ 移除链接 + 发布。
+    fn win_link_stop(&mut self, node: &str) {
+        self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));
+        self.win_links.stopped(node);
+        self.publish_tunnel_state(false);
+    }
+
+    /// F402:这些 pane 离开了「已连接」(关闭 / 进重连或断开 / 换节点 / 所在标签关闭)。
+    /// 集合因此变空的链接当场经漏斗关掉。
+    fn win_link_leave(&mut self, generation: u64, panes: &[PaneId]) {
+        let keys: Vec<crate::win_link::PaneId> = panes
+            .iter()
+            .map(|p| crate::win_link::pane_key(generation, p.0))
+            .collect();
+        self.win_link_leave_keys(&keys);
+    }
+
+    fn win_link_leave_keys(&mut self, keys: &[crate::win_link::PaneId]) {
+        for (node, pane) in self.win_links.members() {
+            if !keys.contains(&pane) {
+                continue;
+            }
+            if let crate::win_link::Leave::Stop(_) = self.win_links.pane_left(&node, pane) {
+                self.win_link_stop(&node);
+            }
+        }
+    }
+
+    /// F402:改树之前用 `win_pane_roster` 记下名册,改完调这里 —— 名册里此刻已经没有
+    /// `PaneState` 的(关掉的 pane 连同级联掉的抽屉、预设减屏关掉的)离开。
+    fn win_link_leave_vanished(&mut self, before: Option<(u64, Vec<PaneId>)>) {
+        let Some((generation, ids)) = before else {
+            return;
+        };
+        let ws = self
+            .tabs
+            .by_generation(generation)
+            .and_then(|t| t.content.as_terminal())
+            .map(|t| &t.ws);
+        let gone: Vec<PaneId> = ids
+            .into_iter()
+            .filter(|id| match ws {
+                Some(ws) => ws.pane(*id).is_none(),
+                None => true,
+            })
+            .collect();
+        self.win_link_leave(generation, &gone);
+    }
+
+    /// F402:整个标签要被丢弃(`wind_down` 之前调):它的 pane 全部离开。
+    fn win_link_tab_gone(&mut self, tab: &Tab<TabContent>) {
+        if let Some(t) = tab.content.as_terminal() {
+            let ids: Vec<PaneId> = t.ws.panes().iter().map(|p| p.id).collect();
+            self.win_link_leave(t.ws.generation(), &ids);
+        }
+    }
+
+    /// F402:每次泵完 IO 扫一遍 —— 集合里不再「已连接」的 pane 一律离开。
+    ///
+    /// 两个用途:① `Workspace::pump` 内部的状态跃迁(rx 关闭 → `Reconnecting` /
+    /// `Disconnected`、死抽屉被收掉)发生在 `Workspace` 里,App 没有别的挂点;
+    /// ② 兜底列举式入口漏掉的那条(F401 教训)。没有链接时零开销(T3)。
+    fn win_link_sweep(&mut self) {
+        let members = self.win_links.members();
+        if members.is_empty() {
+            return;
+        }
+        let connected = connected_win_panes(&self.tabs);
+        let gone: Vec<crate::win_link::PaneId> = members
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| !connected.contains(p))
+            .collect();
+        self.win_link_leave_keys(&gone);
+    }
+
+    /// F402:周期对账(搭 F338 的车)。集合空了却没停的、运行表里没人认领的保留区 id
+    /// 一律停,停了就发布。
+    fn reconcile_win_links(&mut self) {
+        let running: Vec<mullion_store::TunnelId> = self
+            .tunnels
+            .snapshot()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let reap = self.win_links.reconcile(&running);
+        for id in &reap {
+            log::info!(target: "mullion", "F402:对账停掉隐藏隧道 {}", id.0);
+            match self.win_links.node_of(*id) {
+                Some(node) => self.win_link_stop(&node),
+                None => self.stop_tunnel(*id),
+            }
+        }
+        if !reap.is_empty() {
+            self.publish_tunnel_state(false);
+        }
+    }
+
     fn retire(&mut self, r: crate::tunnels::Retired) {
         let crate::tunnels::Retired { mut handle, token } = r;
         let Some(token) = token else {
@@ -14267,6 +14432,27 @@ impl App {
         };
         self.tunnel_target_faults.on_state(id, &state);
         self.publish_tunnel_state(false);
+        // F402:隐藏隧道(Windows 连接)断即终止 —— 收尾、移除链接、报「已断开」。
+        // **不走**下面的常规失败 toast:隐藏隧道在隧道列表里没有行,那条文案指不到任何东西。
+        if id.is_hidden() {
+            if matches!(state, mullion_ssh::tunnel::TunnelState::Failed(_)) {
+                match self.win_links.tunnel_failed(id) {
+                    Some(node) => {
+                        self.win_link_stop(&node);
+                        self.ui
+                            .set_toast(crate::ui::toast::Kind::Warn, "Windows 连接已断开");
+                    }
+                    // 没人认领的残留:照样停,不出声(对账也会停它)。
+                    None => {
+                        self.stop_tunnel(id);
+                        self.publish_tunnel_state(false);
+                    }
+                }
+            }
+            mark_ui_dirty!(self.ui_dirty);
+            self.request_ui_redraw();
+            return;
+        }
         // F368:自动拉起的那条还没跑起来就挂了 → 停掉、重新发布(否则别的
         // 窗口一直显示「在另一个窗口连接中…」)、**不播** F115 toast(N 条
         // 就是 N 个 toast),计进状态栏「N 条未自动启动」。
@@ -15905,9 +16091,11 @@ impl ApplicationHandler<UserEvent> for App {
                                     crate::shell::input_route::CtrlD::SendEof => {}
                                     crate::shell::input_route::CtrlD::ClosePane => {
                                         let id = self.active_ws().map(Workspace::focus);
+                                        let before = self.active_ws().map(win_pane_roster);
                                         if let (Some(id), Some(ws)) = (id, self.active_ws_mut()) {
                                             ws.close_pane(id);
                                         }
+                                        self.win_link_leave_vanished(before);
                                         mark_ui_dirty!(self.ui_dirty);
                                         self.request_ui_redraw();
                                         return;
@@ -16838,6 +17026,7 @@ impl ApplicationHandler<UserEvent> for App {
                                         // F332:同 `close_active_tab`。
                                         self.paste_batches
                                             .drop_generation(tab.content.generation());
+                                        self.win_link_tab_gone(&tab);
                                         wind_down(tab);
                                     }
                                     mark_ui_dirty!(self.ui_dirty);
@@ -17093,6 +17282,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 // `Arc<SshSession>`,不显式 abort 就可能在退出
                                 // 途中再往一条正在拆的 channel 上发命令。
                                 for tab in self.tabs.drain() {
+                                    self.win_link_tab_gone(&tab);
                                     wind_down(tab);
                                 }
                                 event_loop.exit();
@@ -19099,6 +19289,30 @@ fn pump_all_tabs(tabs: &mut Tabs<TabContent>, now_ms: u64, now: Instant) -> bool
     active_flushed
 }
 
+/// F402:`(世代号, 有 PaneState 的 pane id)` 名册,配 `App::win_link_leave_vanished` 用。
+fn win_pane_roster(ws: &Workspace) -> (u64, Vec<PaneId>) {
+    (ws.generation(), ws.panes().iter().map(|p| p.id).collect())
+}
+
+/// F402:此刻「已连接」的 pane 的键(`win_link::pane_key`)。
+///
+/// 判据:有 `PaneState`、状态 `Live`、且不是 `host_pending`(F162 的身份照抄态 /
+/// 拨不了号的占位)。还没挂 `PaneState` 的叶子(正在开 channel)不算。
+fn connected_win_panes(tabs: &Tabs<TabContent>) -> std::collections::BTreeSet<u64> {
+    tabs.iter()
+        .filter_map(|t| t.content.as_terminal())
+        .flat_map(|t| {
+            let g = t.ws.generation();
+            t.ws.panes()
+                .iter()
+                .filter(|p| {
+                    p.status == crate::shell::workspace::PaneStatus::Live && !p.host_pending
+                })
+                .map(move |p| crate::win_link::pane_key(g, p.id.0))
+        })
+        .collect()
+}
+
 /// F337:逐标签结算待办。`viewer` = 窗口有焦点 **且** 是活动标签 → 该标签的焦点 pane。
 /// 返回各标签结论的并。
 fn settle_attention_of(
@@ -20230,25 +20444,25 @@ mod tests {
         apply_tab_props, arrival_of, attach_check_verdict, auto_dial_summary, automation_for_leaf,
         autoscroll_for_pane, background_vt_deadline, blink_on_at, blink_wake_at,
         clear_leaf_attach_intent, clip_still_matches_what_was_pasted, cloud_backoff_ms,
-        compose_window_title, convert_inline_to_credential, credential_delete_error,
-        credential_from_session_toast, decide_paste, dialing_from, dismiss_areas, dismiss_verdict,
-        download_job, draft_baseline_is_in_vault, drive_attach_checks_of, earliest,
-        effective_focus_of, expand_tilde, files_owner_generation_of, files_path_editing_of,
-        files_start_dir, finish_password_change, follow_for_clip_mode, font_px_for,
-        has_real_action, history_rows_of, history_sync, host_for_fresh, ime_cursor_area,
-        ime_goes_to_terminal_of, leaf_identity_of, new_pane_emulator, next_auto_dial,
-        next_panel_selection_index, opt_buf_dirty, overwrite_alert_applies, pane_reports_of,
-        pane_still_wanted, paste_seq_is_stale, place_dead_pane_of, project_lamps_have_audience,
-        pump_all_tabs, reattach_pane, reconcile_plan_of, rehost_pane, rehost_voids_attach_intent,
-        remote_bookmark_owner, resolved_scrollback, session_manager_dirty, settle_attention_of,
-        should_check_attach, should_flash, should_pop_cloud_error, should_pop_transfer_error,
-        snapshot_tabs_of, sync_plan_of, sync_remote_bookmarks_of, sync_timeout_wake_at,
-        sync_timeout_wake_of, tab_has_attention, tab_keeps_template, tab_title,
-        take_next_restore_dial, tmux_attach_for_connect, upload_job, user_event_marks_dirty,
-        wind_down, window_title_of, AttachCheck, AttachVerdict, DialTicket, HistorySync, Modal,
-        OpFollow, PasteDecision, Reconcile, ReconcileView, RehostKind, RestoredTab, SshConfig,
-        SyncPlan, Tab, TabContent, TerminalTab, TmuxAttach, UserEvent, CLOUD_POLL_MS,
-        DISMISS_EXEMPT, DISMISS_ORDER,
+        compose_window_title, connected_win_panes, convert_inline_to_credential,
+        credential_delete_error, credential_from_session_toast, decide_paste, dialing_from,
+        dismiss_areas, dismiss_verdict, download_job, draft_baseline_is_in_vault,
+        drive_attach_checks_of, earliest, effective_focus_of, expand_tilde,
+        files_owner_generation_of, files_path_editing_of, files_start_dir, finish_password_change,
+        follow_for_clip_mode, font_px_for, has_real_action, history_rows_of, history_sync,
+        host_for_fresh, ime_cursor_area, ime_goes_to_terminal_of, leaf_identity_of,
+        new_pane_emulator, next_auto_dial, next_panel_selection_index, opt_buf_dirty,
+        overwrite_alert_applies, pane_reports_of, pane_still_wanted, paste_seq_is_stale,
+        place_dead_pane_of, project_lamps_have_audience, pump_all_tabs, reattach_pane,
+        reconcile_plan_of, rehost_pane, rehost_voids_attach_intent, remote_bookmark_owner,
+        resolved_scrollback, session_manager_dirty, settle_attention_of, should_check_attach,
+        should_flash, should_pop_cloud_error, should_pop_transfer_error, snapshot_tabs_of,
+        sync_plan_of, sync_remote_bookmarks_of, sync_timeout_wake_at, sync_timeout_wake_of,
+        tab_has_attention, tab_keeps_template, tab_title, take_next_restore_dial,
+        tmux_attach_for_connect, upload_job, user_event_marks_dirty, wind_down, window_title_of,
+        AttachCheck, AttachVerdict, DialTicket, HistorySync, Modal, OpFollow, PasteDecision,
+        Reconcile, ReconcileView, RehostKind, RestoredTab, SshConfig, SyncPlan, Tab, TabContent,
+        TerminalTab, TmuxAttach, UserEvent, CLOUD_POLL_MS, DISMISS_EXEMPT, DISMISS_ORDER,
     };
     use crate::frame::FrameLimiter;
     use crate::reflow::{reflow, ResizeSink};
@@ -27525,6 +27739,202 @@ mod tests {
             .matches("self.tunnels.stop(")
             .count();
         assert_eq!((hits, inside), (1, 1), "有停止入口绕过了 stop_tunnel");
+    }
+
+    /// F402:「已连接」判据 —— 有 `PaneState`、`Live`、不是 `host_pending`;键带世代号,
+    /// 两代里同号的 pane 是两个键。
+    ///
+    /// 自证会变红:去掉 `connected_win_panes` 里的 `!p.host_pending` 或改用裸 `p.id.0`。
+    #[test]
+    fn only_live_panes_on_their_own_connection_count_as_connected_for_the_windows_link() {
+        use crate::shell::workspace::tests_support::ws_with;
+        use crate::shell::workspace::PaneStatus;
+        use crate::win_link::pane_key;
+        let (mut ws, _probes) = ws_with(4);
+        ws.pane_mut(PaneId(2)).unwrap().status = PaneStatus::Reconnecting;
+        ws.pane_mut(PaneId(3)).unwrap().status = PaneStatus::Disconnected;
+        ws.pane_mut(PaneId(4)).unwrap().host_pending = true;
+        let mut tabs: Tabs<TabContent> = Tabs::default();
+        tabs.open("a".into(), None, terminal_tab_of(ws));
+        tabs.open("b".into(), None, second_terminal_tab(5));
+        let got = connected_win_panes(&tabs);
+        let want: std::collections::BTreeSet<u64> = [pane_key(0, 1), pane_key(5, 1)].into();
+        assert_eq!(got, want);
+    }
+
+    /// F402:`Workspace::pump` 里 rx 关闭把 pane 翻成 `Reconnecting` —— 这条跃迁发生在
+    /// `Workspace` 内部,App 唯一的挂点是 `pump_io` 之后的 `win_link_sweep`。这里钉住
+    /// 「泵完之后它就不在已连接集合里」,扫描才扫得到它。
+    #[test]
+    fn a_pane_whose_link_dies_in_the_pump_drops_out_of_the_connected_set() {
+        use crate::shell::workspace::tests_support::ws_with;
+        use crate::win_link::pane_key;
+        let (mut ws, mut probes) = ws_with(2);
+        ws.link_alive = |_, _| false;
+        let mut tabs: Tabs<TabContent> = Tabs::default();
+        tabs.open("a".into(), None, terminal_tab_of(ws));
+        assert!(connected_win_panes(&tabs).contains(&pane_key(0, 1)));
+        drop(probes.remove(0)); // pane 1 的发送端没了 = rx 关闭
+        pump_all_tabs(&mut tabs, 0, Instant::now());
+        let after = connected_win_panes(&tabs);
+        assert!(!after.contains(&pane_key(0, 1)), "进了重连还算已连接");
+        assert!(after.contains(&pane_key(0, 2)));
+    }
+
+    /// F402 Step 5:周期对账的两层合起来 —— 库对账豁免保留区;`win_link` 对账只停
+    /// 「没人认领的保留区 id」与「集合已空的链接」,集合非空的链接一条都不碰。
+    #[test]
+    fn periodic_reconcile_stops_unowned_hidden_tunnels_but_never_a_held_link() {
+        use mullion_ssh::tunnel::TunnelState;
+        use mullion_store::TunnelId;
+        let mut links = crate::win_link::WinLinks::default();
+        let held = links
+            .begin("u@h:22", [crate::win_link::pane_key(1, 2)])
+            .unwrap();
+        let stray = TunnelId::hidden_for("ghost@h:22");
+        let running = vec![
+            (TunnelId(7), TunnelState::Running),
+            (held, TunnelState::Running),
+            (stray, TunnelState::Running),
+        ];
+        let by_store = crate::tunnels::running_but_gone_from_store(&running, &[]);
+        assert_eq!(by_store, vec![TunnelId(7)], "库对账误伤了隐藏隧道");
+        let ids: Vec<TunnelId> = running.iter().map(|(id, _)| *id).collect();
+        assert_eq!(links.reconcile(&ids), vec![stray]);
+    }
+
+    /// F402 Step 2:pane 离开「已连接」的**每个**入口都要让它离开 Windows 连接。
+    /// 入口表见 F402-B Task 4 的提交正文;泵内跃迁与漏网之鱼由 `win_link_sweep` 兜底。
+    ///
+    /// 自证会变红:逐条删掉下面每个入口里的那句(已逐条做过)。
+    #[test]
+    fn every_pane_exit_leaves_the_windows_link() {
+        let src = prod_src();
+        // ① 整标签丢弃:每一处 `wind_down(` 调用的上一行都是 `win_link_tab_gone`。
+        let lines: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let mut calls = 0;
+        for (i, l) in lines.iter().enumerate() {
+            if l.contains("wind_down(") && !l.starts_with("fn wind_down(") {
+                calls += 1;
+                assert!(
+                    lines[i - 1].starts_with("self.win_link_tab_gone(&"),
+                    "这处丢标签没先离开 Windows 连接:{l}"
+                );
+            }
+        }
+        assert!(calls >= 5, "wind_down 调用点数对不上({calls}),锚点失效");
+        // ② Ctrl+D 关 pane:改树前记名册、改完离开。
+        let ctrl_d = arm_of(src, "crate::shell::input_route::CtrlD::ClosePane");
+        let roster = ctrl_d.find("win_pane_roster").expect("Ctrl+D 没记名册");
+        let close = ctrl_d.find("ws.close_pane(id);").expect("锚点变了");
+        let leave = ctrl_d
+            .find("self.win_link_leave_vanished(before);")
+            .expect("Ctrl+D 关 pane 没离开 Windows 连接");
+        assert!(roster < close && close < leave);
+        // ③ 预设减屏 / 标题条 ×。
+        let land = body_of(src, "fn land_layout_actions(");
+        let roster = land.find("win_pane_roster").expect("布局动作没记名册");
+        let apply = land.find("apply_layout_actions(").expect("锚点变了");
+        let leave = land
+            .find("self.win_link_leave_vanished(before);")
+            .expect("布局动作关 pane 没离开 Windows 连接");
+        assert!(roster < apply && apply < leave);
+        // ④ 关抽屉(热键)。
+        assert!(arm_of(src, "Outcome::Closed { generation, id }")
+            .contains("self.win_link_leave(generation, &[id]);"));
+        // ⑤ 重连补漏:被置回 Reconnecting 的 stray。
+        let rec = body_of(src, "fn on_pane_reconnected(");
+        assert!(rec.contains("strays.push(id);"));
+        assert!(rec.contains("self.win_link_leave(generation, &strays);"));
+        // ⑥ 摆成 Disconnected 的占位(恢复失败 / 换节点失败 / 开分屏失败)。
+        let dead = body_of(src, "fn place_dead_pane(");
+        let placed = dead.find("if place_dead_pane_of(").expect("锚点变了");
+        assert!(dead[placed..].contains("self.win_link_leave(generation, &[pane]);"));
+        // ⑦ 换节点成功。
+        let rehost = body_of(src, "fn on_pane_rehosted(");
+        let ok = rehost
+            .find("if let Some(sink) = attached {")
+            .expect("锚点变了");
+        assert!(rehost[ok..].contains("self.win_link_leave(generation, &[pane]);"));
+        // ⑧ 泵内跃迁(Live → Reconnecting/Disconnected、死抽屉)+ 兜底扫描。
+        let pump = body_of(src, "fn pump_io(");
+        let p = pump.find("pump_all_tabs(&mut self.tabs").expect("锚点变了");
+        let s = pump
+            .find("self.win_link_sweep();")
+            .expect("泵完没扫 Windows 连接");
+        assert!(p < s);
+    }
+
+    /// F402 Step 2:关 Windows 连接只有一个漏斗 —— 离开只经 `win_link_leave_keys`
+    /// (集合空了就进漏斗),移除链接只在 `win_link_stop` 里,漏斗停隧道走 `stop_tunnel`。
+    ///
+    /// 自证会变红:在别处直接调 `self.win_links.pane_left(` / `self.win_links.stopped(`;
+    /// 或删掉 `win_link_leave_keys` 里 `Leave::Stop` 之后的 `win_link_stop`。
+    #[test]
+    fn closing_a_windows_link_has_exactly_one_funnel() {
+        let src = prod_src();
+        let funnel = body_of(src, "fn win_link_stop(");
+        assert!(funnel.contains("self.stop_tunnel(mullion_store::TunnelId::hidden_for(node));"));
+        assert!(funnel.contains("self.win_links.stopped(node);"));
+        assert!(funnel.contains("self.publish_tunnel_state(false);"));
+        assert_eq!(src.matches("self.win_links.stopped(").count(), 1);
+        assert_eq!(src.matches(".pane_left(").count(), 1);
+        let leave = body_of(src, "fn win_link_leave_keys(");
+        let left = leave.find(".pane_left(").expect("离开没进状态机");
+        let stop = leave
+            .find("self.win_link_stop(&node);")
+            .expect("集合空了不关");
+        assert!(left < stop);
+    }
+
+    /// F402:隐藏隧道 `Failed` → 移除链接、经漏斗收尾、报「Windows 连接已断开」,
+    /// 并在常规失败 toast 之前 `return`(隐藏隧道在隧道列表里没有行)。
+    ///
+    /// 自证会变红:删掉 hidden 分支末尾的 `return;`;或去掉 `win_link_stop`。
+    #[test]
+    fn a_failed_hidden_tunnel_retires_its_link_without_the_regular_failure_toast() {
+        let body = body_of(prod_src(), "fn accept_tunnel_state(");
+        let hidden = body.find("if id.is_hidden() {").expect("没有隐藏隧道分支");
+        let regular = body
+            .find("crate::tunnels::failure_announcement(")
+            .expect("锚点变了");
+        assert!(hidden < regular);
+        let branch = body_of(&body[hidden..], "if id.is_hidden()");
+        let failed = branch
+            .find("self.win_links.tunnel_failed(id)")
+            .expect("没移除链接");
+        let funnel = branch.find("self.win_link_stop(&node);").expect("没收尾");
+        assert!(failed < funnel);
+        assert!(branch.contains("\"Windows 连接已断开\""));
+        assert!(branch.trim_end_matches('}').trim_end().ends_with("return;"));
+    }
+
+    /// F402 Step 5:`win_link` 对账挂在库对账后面,且库没打开时照样跑(判据不来自库)。
+    ///
+    /// 自证会变红:删掉任一处 `self.reconcile_win_links();`;或对账体不再停。
+    #[test]
+    fn windows_links_are_reconciled_after_the_store_with_or_without_a_store() {
+        let body = body_of(prod_src(), "fn stop_tunnels_gone_from_store(");
+        let no_store = body_of(body, "let Some(store) = self.store.as_ref() else");
+        assert!(
+            no_store.contains("self.reconcile_win_links();"),
+            "库没打开就不对账了"
+        );
+        let store_side = body
+            .find("crate::tunnels::running_but_gone_from_store(")
+            .expect("锚点变了");
+        let tail = body
+            .rfind("self.reconcile_win_links();")
+            .expect("库对账之后没对账");
+        assert!(store_side < tail);
+        let rec = body_of(prod_src(), "fn reconcile_win_links(");
+        assert!(rec.contains("self.win_links.reconcile(&running)"));
+        assert!(rec.contains("Some(node) => self.win_link_stop(&node),"));
+        assert!(rec.contains("None => self.stop_tunnel(*id),"));
     }
 
     /// F401 复核 R-3:收尾任务必须**先**等监管任务结束(本机侧 socket 已断)
