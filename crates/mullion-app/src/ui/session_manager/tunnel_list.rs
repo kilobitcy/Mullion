@@ -75,10 +75,18 @@ pub(crate) fn forward_line(rec: &TunnelRecord) -> String {
         TunnelKind::Remote {
             target_host,
             target_port,
+            link_host_sshd,
             ..
         } => format!(
-            "远端 :{} → {}:{}",
-            rec.listen_port, target_host, target_port
+            "远端 :{} → {}:{}{}",
+            rec.listen_port,
+            target_host,
+            target_port,
+            if *link_host_sshd {
+                " (联动 sshd)"
+            } else {
+                ""
+            }
         ),
         TunnelKind::Dynamic => format!("动态 :{} (SOCKS5)", rec.listen_port),
     }
@@ -1075,6 +1083,21 @@ mod tests {
             forward_line(&rec(3, TunnelKind::Dynamic)),
             "动态 :3306 (SOCKS5)"
         );
+    }
+
+    /// F401:联动本机 sshd 的远程转发,列表行里要说明。
+    #[test]
+    fn a_linked_remote_tunnel_says_so_in_its_forward_line() {
+        let rec = rec(
+            1,
+            TunnelKind::Remote {
+                target_host: "127.0.0.1".into(),
+                target_port: 22,
+                expose: false,
+                link_host_sshd: true,
+            },
+        );
+        assert!(forward_line(&rec).ends_with("(联动 sshd)"));
     }
 
     /// F385:状态常驻。没启动 = 「未启动」灰档;本窗口运行态压过别的窗口;

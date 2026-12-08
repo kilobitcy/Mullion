@@ -53,6 +53,8 @@ pub struct TunnelEditorBuffer {
     pub expose: bool,
     pub note: String,
     pub autostart: bool,
+    /// F401:远程转发联动本机 sshd。只在 `Remote` 下写回。
+    pub link_host_sshd: bool,
 }
 
 impl Default for TunnelEditorBuffer {
@@ -68,6 +70,7 @@ impl Default for TunnelEditorBuffer {
             expose: false,
             note: String::new(),
             autostart: false,
+            link_host_sshd: false,
         }
     }
 }
@@ -75,7 +78,7 @@ impl Default for TunnelEditorBuffer {
 impl TunnelEditorBuffer {
     /// 从已有记录回填。
     pub fn from_record(rec: &mullion_store::TunnelRecord) -> Self {
-        let (kind, target_host, target_port, expose) = match &rec.kind {
+        let (kind, target_host, target_port, expose, link_host_sshd) = match &rec.kind {
             TunnelKind::Local {
                 target_host,
                 target_port,
@@ -85,19 +88,27 @@ impl TunnelEditorBuffer {
                 target_host.clone(),
                 target_port.to_string(),
                 *expose,
+                false,
             ),
             TunnelKind::Remote {
                 target_host,
                 target_port,
                 expose,
-                ..
+                link_host_sshd,
             } => (
                 TunnelKindUi::Remote,
                 target_host.clone(),
                 target_port.to_string(),
                 *expose,
+                *link_host_sshd,
             ),
-            TunnelKind::Dynamic => (TunnelKindUi::Dynamic, String::new(), String::new(), false),
+            TunnelKind::Dynamic => (
+                TunnelKindUi::Dynamic,
+                String::new(),
+                String::new(),
+                false,
+                false,
+            ),
         };
         Self {
             session_id: Some(rec.session_id),
@@ -109,6 +120,7 @@ impl TunnelEditorBuffer {
             expose,
             note: rec.note.clone(),
             autostart: rec.autostart,
+            link_host_sshd,
         }
     }
 }
@@ -155,7 +167,7 @@ pub fn build_tunnel_draft(buf: &TunnelEditorBuffer) -> Result<TunnelDraft, Strin
                     target_host,
                     target_port,
                     expose,
-                    link_host_sshd: false,
+                    link_host_sshd: buf.link_host_sshd,
                 }
             }
         }
@@ -165,7 +177,8 @@ pub fn build_tunnel_draft(buf: &TunnelEditorBuffer) -> Result<TunnelDraft, Strin
         listen_port,
         name: buf.name.trim().to_string(),
         note: buf.note.trim().to_string(),
-        autostart: buf.autostart,
+        // F401 K4:联动 sshd 与自动启动互斥,表单置灰只是提示,这里兜底。
+        autostart: buf.autostart && !(buf.kind == TunnelKindUi::Remote && buf.link_host_sshd),
         kind,
     })
 }
@@ -597,9 +610,25 @@ pub(super) fn show(
                 );
                 ui.end_row();
 
+                // F401:远程转发联动本机 sshd,仅 Windows。
+                if cfg!(windows) && buf.kind == TunnelKindUi::Remote {
+                    ui.label("");
+                    ui.checkbox(&mut buf.link_host_sshd, "联动本机 OpenSSH 服务");
+                    ui.end_row();
+                    ui.label("");
+                    ui.colored_label(
+                        theme::c32(t.fg_dimmer),
+                        "启动隧道时同时启动本机 sshd,停止后一并停掉。开着时节点能以管理员身份在本机执行任意程序",
+                    );
+                    ui.end_row();
+                }
+
                 // F368:库打开后自动拉起。只走不交互的路,说明里先讲清楚。
                 ui.label("");
-                ui.checkbox(&mut buf.autostart, "自动启动");
+                ui.add_enabled(
+                    !(buf.kind == TunnelKindUi::Remote && buf.link_host_sshd),
+                    egui::Checkbox::new(&mut buf.autostart, "自动启动"),
+                );
                 ui.end_row();
                 ui.label("");
                 ui.colored_label(
@@ -703,6 +732,7 @@ mod tests {
             expose: false,
             note: String::new(),
             autostart: false,
+            link_host_sshd: false,
         }
     }
 
@@ -1154,5 +1184,34 @@ mod tests {
             "SFTP 节点出现在了隧道的会话候选里: {candidates:?}"
         );
         assert_eq!(candidates.len(), 1, "只有一条 SSH 会话,候选也该只有一条");
+    }
+
+    /// F401:勾选写回 Remote;其他两类即使 buf 里置了位,也不写回(类型上就没有这个字段)。
+    #[test]
+    fn link_host_sshd_is_written_back_for_remote_only() {
+        let mut r = filled(TunnelKindUi::Remote);
+        r.link_host_sshd = true;
+        assert!(matches!(
+            build_tunnel_draft(&r).unwrap().kind,
+            TunnelKind::Remote {
+                link_host_sshd: true,
+                ..
+            }
+        ));
+        let mut l = filled(TunnelKindUi::Local);
+        l.link_host_sshd = true;
+        assert!(matches!(
+            build_tunnel_draft(&l).unwrap().kind,
+            TunnelKind::Local { .. }
+        ));
+    }
+
+    /// F401 K4:勾了联动,草稿里的自动启动一律是 false。
+    #[test]
+    fn linking_host_sshd_clears_autostart_in_the_draft() {
+        let mut r = filled(TunnelKindUi::Remote);
+        r.link_host_sshd = true;
+        r.autostart = true;
+        assert!(!build_tunnel_draft(&r).unwrap().autostart);
     }
 }
