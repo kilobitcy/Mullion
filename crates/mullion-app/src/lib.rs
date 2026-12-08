@@ -54,6 +54,7 @@ pub mod wev;
 pub mod win_assets;
 pub mod win_link;
 pub mod win_node;
+pub mod win_open;
 
 /// F190:全局分配器换成带记账的那层。
 ///
