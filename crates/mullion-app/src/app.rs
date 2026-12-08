@@ -3126,6 +3126,12 @@ enum Modal {
     /// **不进 `touched_store`**:它一行 store 都不写(启停只动运行表,
     /// 编辑跳转交给会话管理器)。
     TunnelPopup,
+    /// F401:联动 sshd 的危险确认框。没有输入框,但有一颗一按就让节点能在本机
+    /// 执行程序的按钮,空格/回车是按钮激活键 —— 不算模态的话按键既漏给远端
+    /// shell、又可能误触(T8)。
+    ///
+    /// **不进 `touched_store`**:它只写本机配置目录里的确认标记,不碰会话库。
+    HostSshdConsent,
 }
 
 impl Modal {
@@ -3156,6 +3162,7 @@ impl Modal {
         Modal::OverwriteAlert,
         Modal::MemoPopup,
         Modal::TunnelPopup,
+        Modal::HostSshdConsent,
     ];
 }
 
@@ -3198,14 +3205,16 @@ const DISMISS_ORDER: &[Modal] = &[
 ///   行为两条路。
 /// - `OverwriteAlert`(F366):点外面关掉 = 静默丢掉重试机会,而失败的文件
 ///   此刻在传输面板里可能已经看不见了。
+/// - `HostSshdConsent`(F401):同 `Paste`,走 `egui::Modal` 自带的遮罩点击。
 ///
 /// **这张表只作文档与完备性对照**(见下面
 /// `every_dialog_is_either_in_the_dismiss_order_or_explicitly_exempt`),
-/// 豁免的实际生效点是 `dismiss_areas` 里这九个变体各自的 `None` 那一臂——
+/// 豁免的实际生效点是 `dismiss_areas` 里这十个变体各自的 `None` 那一臂——
 /// `dismiss_verdict` 只读 `DISMISS_ORDER`,一个弹窗没在 `DISMISS_ORDER`
 /// 里就永远问不到它,豁不豁免全看 `dismiss_areas` 答不答得出 area。
 #[allow(dead_code)]
 const DISMISS_EXEMPT: &[Modal] = &[
+    Modal::HostSshdConsent,
     Modal::Unlock,
     Modal::HostKey,
     Modal::Editor,
@@ -3284,6 +3293,8 @@ fn draft_baseline_is_in_vault(m: Modal) -> bool {
         Modal::MemoPopup => true,
         // F369:浮层里没有任何草稿,启停只动运行表。
         Modal::TunnelPopup => false,
+        // F401:确认框没有草稿;确认标记在本机配置目录,不在库里。
+        Modal::HostSshdConsent => false,
         // F46-a:迁移包弹窗里只有一串口令,库里的表跟它没有任何对应关系
         // (导入那一刻是整份替换磁盘文件,内存里的库根本不参与)。
         Modal::Pack => false,
@@ -3330,7 +3341,8 @@ fn dismiss_areas(ui: &crate::ui::UiState, m: Modal) -> Option<Vec<egui::Id>> {
         egui::Id::new(title)
     }
     match m {
-        Modal::Unlock
+        Modal::HostSshdConsent
+        | Modal::Unlock
         | Modal::HostKey
         | Modal::Editor
         | Modal::FilesPathEdit
@@ -5366,6 +5378,8 @@ impl App {
             Modal::MemoPopup => self.ui.memo_popup.is_some(),
             // F369:见 `Modal::TunnelPopup` 的说明(T8)。
             Modal::TunnelPopup => self.ui.tunnel_popup.is_some(),
+            // F401:见 `Modal::HostSshdConsent` 的说明(T8)。
+            Modal::HostSshdConsent => self.ui.host_sshd_consent.is_some(),
         })
     }
 
@@ -5413,6 +5427,8 @@ impl App {
             Modal::MemoPopup => self.ui.memo_popup.as_ref().is_some_and(|d| d.note_dirty()),
             // F369:浮层没有草稿,点外面直接关。
             Modal::TunnelPopup => false,
+            // F401:在 `DISMISS_EXEMPT` 里,问不到;没有草稿,如实答不脏。
+            Modal::HostSshdConsent => false,
             // 分组管理器唯一的草稿就是那个「新建分组」输入框。
             Modal::GroupManager => !self.ui.group_name_buf.trim().is_empty(),
             Modal::TabProps => self.ui.tab_props.as_ref().is_some_and(|d| {
@@ -5556,7 +5572,8 @@ impl App {
                 self.ui.memo_popup = None;
             }
             Modal::TunnelPopup => self.ui.tunnel_popup = None,
-            Modal::Unlock
+            Modal::HostSshdConsent
+            | Modal::Unlock
             | Modal::HostKey
             | Modal::Editor
             | Modal::FilesPathEdit
@@ -13773,11 +13790,50 @@ impl App {
         let retry: Arc<dyn mullion_ssh::known_hosts::HostKeyPolicy> = Arc::new(
             crate::host_key::TrustedOnlyPolicy::new(self.known_hosts.clone()),
         );
-        // F401:本轮的联动 sshd 凭据,**在 spawn 之前**定下(Task 6 在此 issue)。
-        // 同一个变量既给状态 sink 捕获(Failed 时 release 的是本轮这张,旧一轮
-        // 晚到的 Failed 动不了新一轮,见 `tunnels::token_to_release`),又登记进运行表
-        // (停止时由 `retire` 收尾)。
-        let token: Option<crate::host_sshd::Token> = None;
+        // F401:联动 sshd 的闸。闸在这里而不是勾选处:迁移包/云备份带来的已勾选
+        // 配置也得过确认(复核 F3);自动启动一律不拉起(K4,真正的执行入口)。
+        //
+        // 位置:上面所有会失败的步骤(`ssh_config_for`/bind)之后、建 sink 之前。
+        // 从这里到 `insert` 之间没有任何会提前返回的路径(`spawn_tunnel` 不失败),
+        // 所以失败路径既不启 sshd 也不发 token;`start()` 自己失败时还没 issue。
+        //
+        // 本轮的凭据同一个变量既给状态 sink 捕获(Failed 时 release 的是本轮这张,
+        // 旧一轮晚到的 Failed 动不了新一轮,见 `tunnels::token_to_release`),又登记
+        // 进运行表(停止时由 `retire` 收尾)。
+        // sshd 启停结果的 toast 留到最后发:toast 只有一个槽位,先发会被下面
+        // 「隧道启动中…」盖掉。
+        let mut sshd_note: Option<&'static str> = None;
+        let token: Option<crate::host_sshd::Token> = if rec.links_host_sshd() {
+            let dir = crate::shell::store::config_dir();
+            let consented = dir.as_deref().is_some_and(crate::host_sshd::has_consent);
+            match crate::host_sshd::gate(auto, consented) {
+                crate::host_sshd::Gate::RefuseAuto => {
+                    return Err("联动 sshd 的隧道不自动启动".into());
+                }
+                crate::host_sshd::Gate::AskConsent => {
+                    self.ui.host_sshd_consent = Some(id);
+                    return Ok(());
+                }
+                crate::host_sshd::Gate::Proceed => {}
+            }
+            match crate::host_sshd::start()? {
+                crate::host_sshd::Started::ByUs => {
+                    if let Some(d) = dir.as_deref() {
+                        let _ = crate::host_sshd::claim(d);
+                    }
+                    sshd_note = Some("已启动本机 sshd");
+                }
+                crate::host_sshd::Started::AlreadyRunning => {
+                    if !dir.as_deref().is_some_and(crate::host_sshd::is_claimed) {
+                        sshd_note =
+                            Some("本机 sshd 原本就在运行,不是 Mullion 启动的,停隧道时不会停它");
+                    }
+                }
+            }
+            Some(self.host_sshd_ledger.issue(id))
+        } else {
+            None
+        };
         let proxy = self.proxy.clone();
         let sink: mullion_ssh::tunnel::StateSink = Arc::new(move |state| {
             let release = crate::tunnels::token_to_release(&state, token);
@@ -13809,6 +13865,9 @@ impl App {
             self.ui
                 .set_toast(crate::ui::toast::Kind::Busy, "隧道启动中…");
         }
+        if let Some(note) = sshd_note {
+            self.ui.set_toast(crate::ui::toast::Kind::Ok, note);
+        }
         Ok(())
     }
 
@@ -13827,10 +13886,11 @@ impl App {
                 return;
             };
             // 排队期间用户可能已经取消勾选(或删掉了这条):以库里此刻为准。
-            let still = self
-                .store
-                .as_ref()
-                .is_some_and(|s| s.tunnels().iter().any(|t| t.id == id && t.autostart));
+            let still = self.store.as_ref().is_some_and(|s| {
+                s.tunnels()
+                    .iter()
+                    .any(|t| t.id == id && t.autostart && !t.links_host_sshd())
+            });
             if !still {
                 auto.forget(id);
                 continue;
@@ -17119,6 +17179,27 @@ impl ApplicationHandler<UserEvent> for App {
                     self.forget_tunnel_autostart(id);
                     if let Err(e) = self.start_tunnel(id, crate::tunnels::StartMode::Manual) {
                         self.ui.set_error(e);
+                    }
+                }
+                // F401:危险确认的结果。确认 = 记下本机已确认,再走一遍正常启动;
+                // 取消(含 Esc/点遮罩)= 什么都不启。
+                if let Some(ok) = self.ui.host_sshd_consent_reply.take() {
+                    if let Some(id) = self.ui.host_sshd_consent.take() {
+                        if ok {
+                            match crate::shell::store::config_dir() {
+                                Some(d) => match crate::host_sshd::give_consent(&d) {
+                                    Ok(()) => {
+                                        if let Err(e) =
+                                            self.start_tunnel(id, crate::tunnels::StartMode::Manual)
+                                        {
+                                            self.ui.set_error(e);
+                                        }
+                                    }
+                                    Err(e) => self.ui.set_error(format!("没能记下本机确认:{e}")),
+                                },
+                                None => self.ui.set_error("找不到本机配置目录,没能记下确认".into()),
+                            }
+                        }
                     }
                 }
                 // F268:右键「克隆」。深拷贝在 store 层(`Vault::clone_tunnel`),
@@ -23014,6 +23095,10 @@ mod tests {
                     Modal::ALL.contains(&Modal::TunnelPopup),
                     "TunnelPopup 没登记进 Modal::ALL(T8/F369)"
                 ),
+                Modal::HostSshdConsent => assert!(
+                    Modal::ALL.contains(&Modal::HostSshdConsent),
+                    "HostSshdConsent 没登记进 Modal::ALL(T8/F401)"
+                ),
                 Modal::Settings => assert!(
                     Modal::ALL.contains(&Modal::Settings),
                     "Settings 没登记进 Modal::ALL(T8)"
@@ -23122,6 +23207,7 @@ mod tests {
             Modal::OverwriteAlert,
             Modal::MemoPopup,
             Modal::TunnelPopup,
+            Modal::HostSshdConsent,
         ] {
             check(m);
         }
@@ -23257,8 +23343,9 @@ mod tests {
                 Modal::TunnelPopup => "tunnel_popup::show(",
                 Modal::ExitConfirm => "if ui_state.exit_pending {",
                 Modal::Pack => "pack_dialog::show(",
-                // 豁免的九类不参与「点外面即关」,也就不需要排序。
-                Modal::Unlock
+                // 豁免的十类不参与「点外面即关」,也就不需要排序。
+                Modal::HostSshdConsent
+                | Modal::Unlock
                 | Modal::HostKey
                 | Modal::Editor
                 | Modal::FilesPathEdit
@@ -23296,20 +23383,22 @@ mod tests {
         }
     }
 
-    /// F239:豁免的是哪九类,写死在这里。
+    /// F239:豁免的是哪十类,写死在这里。
     ///
-    /// **不是**「实现是什么就断言什么」——这九类各有各的理由,任何一个被
+    /// **不是**「实现是什么就断言什么」——这十类各有各的理由,任何一个被
     /// 顺手挪出豁免表都会造成真实损失:主密码框关掉 = 回到无库状态;
     /// TOFU 框关掉 = 一次必须显式回答的安全判断被逃掉;编辑器关掉 =
     /// 未回传的远端文件正文没了;四个就地输入框根本不是窗口,没有「外面」;
     /// 粘贴确认框走 `egui::Modal` 自带的遮罩点击,不在这里重复接;
     /// F366 覆盖失败告警框关掉 = 重试入口(另存的传输输入)一并丢掉,
-    /// 而用户多半是去关 Excel 时顺手点到了窗口外面。
+    /// 而用户多半是去关 Excel 时顺手点到了窗口外面;
+    /// F401 联动 sshd 确认框同粘贴确认框,走 `egui::Modal` 自带的遮罩点击。
     ///
     /// 自证会变红:把任意一个变体从 `DISMISS_EXEMPT` 里挪走。
     #[test]
-    fn the_exemptions_are_exactly_the_nine_that_would_lose_something() {
+    fn the_exemptions_are_exactly_the_ten_that_would_lose_something() {
         let want = [
+            Modal::HostSshdConsent,
             Modal::Unlock,
             Modal::HostKey,
             Modal::Editor,
@@ -27258,6 +27347,79 @@ mod tests {
             !acc.contains("on_host_sshd_release") && !acc.contains("token"),
             "accept_tunnel_state 又按 id 取凭据了 —— 旧轮 Failed 会误放新轮"
         );
+    }
+
+    /// F401 K4:自动启动真正的执行入口必须排除联动 sshd 的隧道 ——
+    /// 只靠表单里置灰挡不住迁移包/云拉包带来的配置。
+    ///
+    /// 自证会变红:去掉 `still` 判定里的 `!t.links_host_sshd()`。
+    #[test]
+    fn autostart_pump_skips_tunnels_that_link_host_sshd() {
+        let body = strip_comments(body_of(prod_src(), "fn pump_tunnel_autostart("));
+        assert!(
+            body.contains("t.id == id && t.autostart && !t.links_host_sshd()"),
+            "自动启动没有排除联动 sshd 的隧道"
+        );
+    }
+
+    /// F401:`start_tunnel` 的联动闸。三件事:
+    /// - 闸在所有会失败的步骤(`ssh_config_for`/bind)**之后** —— 否则那些步骤
+    ///   失败时 sshd 已经起来、token 已经发出,没人 release(泄漏);
+    /// - 闸在建 sink **之前** —— sink 捕获的就是这一轮的 token;
+    /// - 从 issue 到 `insert` 之间没有提前返回。
+    ///
+    /// 自证会变红:把闸挪到 `ssh_config_for` 之前;或在 issue 之后加一个 `return`。
+    #[test]
+    fn the_host_sshd_gate_runs_after_every_fallible_step_and_before_the_sink() {
+        let src = strip_comments(prod_src());
+        let st = body_of(&src, "fn start_tunnel(");
+        let pos = |needle: &str| {
+            st.find(needle)
+                .unwrap_or_else(|| panic!("start_tunnel 里找不到「{needle}」"))
+        };
+        let gate = pos("crate::host_sshd::gate(auto, consented)");
+        let start = pos("crate::host_sshd::start()?");
+        let issue = pos("self.host_sshd_ledger.issue(id)");
+        let sink = pos("let sink: mullion_ssh::tunnel::StateSink");
+        let insert = pos("self.tunnels.insert(id, handle, token)");
+        assert!(
+            pos(".ssh_config_for(rec.session_id)") < gate
+                && st.rfind("bind_local(").unwrap() < gate,
+            "闸在会失败的步骤之前:那些步骤失败时 sshd 已起、token 已发,无人 release"
+        );
+        assert!(gate < start && start < issue && issue < sink && sink < insert);
+        let tail = &st[issue..insert];
+        assert!(
+            !tail.contains("return") && !tail.contains(")?"),
+            "issue 之后还有提前返回的路径,token 会泄漏"
+        );
+    }
+
+    /// F401/T8:危险确认框开着时键盘归 egui,不漏给远端 shell;回答有人收。
+    ///
+    /// 自证会变红:删掉 `modal_open` 里 `HostSshdConsent` 那一臂的判据;
+    /// 或删掉施加点里的 `give_consent`。
+    #[test]
+    fn the_host_sshd_consent_is_a_modal_and_its_reply_is_applied() {
+        let src = strip_comments(prod_src());
+        assert!(
+            body_of(&src, "fn modal_open(")
+                .contains("Modal::HostSshdConsent => self.ui.host_sshd_consent.is_some()"),
+            "确认框没算进模态:按键会漏给远端 shell(T8)"
+        );
+        let at = src
+            .find("if let Some(ok) = self.ui.host_sshd_consent_reply.take() {")
+            .expect("确认框的回答没人收");
+        let arm = &src[at..];
+        let arm = &arm[..arm.find("\n                }\n").unwrap()];
+        let consent = arm
+            .find("crate::host_sshd::give_consent(")
+            .expect("确认后没记下本机确认");
+        let restart = arm
+            .find(".start_tunnel(id, crate::tunnels::StartMode::Manual)")
+            .expect("确认后没重走启动");
+        assert!(consent < restart, "先启动再记确认:重走时闸又会弹一次");
+        assert!(arm.contains("if ok {"), "取消也会启动");
     }
 
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),

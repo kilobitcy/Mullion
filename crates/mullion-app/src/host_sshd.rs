@@ -75,6 +75,26 @@ pub fn verdict(f: Facts) -> Verdict {
     }
 }
 
+/// `start_tunnel` 遇到联动隧道时的第一步判定。纯函数。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// 先弹危险确认框,这次不启动。
+    AskConsent,
+    /// 自动启动路径一律拒绝(K4)。
+    RefuseAuto,
+    Proceed,
+}
+
+pub fn gate(auto: bool, consented: bool) -> Gate {
+    if auto {
+        Gate::RefuseAuto
+    } else if !consented {
+        Gate::AskConsent
+    } else {
+        Gate::Proceed
+    }
+}
+
 /// 认领标记:存在 = sshd 是 Mullion 启动的。不记录是哪个实例 —— 用 F338 看谁还活着。
 pub const CLAIM_FILE: &str = "host-sshd.claimed";
 /// 危险确认标记:本机确认过一次就不再问。按机器记,不进同步数据(复核 F3)。
@@ -305,6 +325,19 @@ mod tests {
                 "{name} 进了迁移包"
             );
         }
+    }
+
+    /// 复核 F3:迁移包带来的已勾选配置,在没确认过的机器上点启动必须先弹确认。
+    #[test]
+    fn an_unconsented_machine_is_asked_before_anything_starts() {
+        assert_eq!(gate(false, false), Gate::AskConsent);
+        assert_eq!(gate(false, true), Gate::Proceed);
+    }
+
+    #[test]
+    fn autostart_never_brings_up_a_linked_tunnel() {
+        assert_eq!(gate(true, true), Gate::RefuseAuto);
+        assert_eq!(gate(true, false), Gate::RefuseAuto);
     }
 
     #[test]

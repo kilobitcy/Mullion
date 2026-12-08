@@ -14,6 +14,7 @@ pub mod group_manager;
 pub mod highlight;
 pub mod history;
 pub mod host_key;
+pub mod host_sshd_consent;
 pub mod ico;
 pub mod icon;
 pub mod import_dialog;
@@ -300,6 +301,12 @@ pub struct UiState {
     /// 多行粘贴确认弹窗的回答(F18)。`Some(true)` = 粘贴;`Some(false)` = 取消。
     /// 同样只承载意图:取出 `pending_paste` 并发送在 app.rs 施加点做。
     pub paste_reply: Option<bool>,
+
+    /// F401:等待危险确认的那条联动 sshd 隧道。`Some` = 确认框开着。
+    pub host_sshd_consent: Option<mullion_store::TunnelId>,
+    /// F401:确认框的回答。`Some(true)` = 确认启动;`Some(false)` = 取消。
+    /// 只承载意图:落确认标记 + 重走启动在 app.rs 施加点做。
+    pub host_sshd_consent_reply: Option<bool>,
 
     /// 「分屏 → 显示/隐藏 pane 标题条」被点了(F83)。app.rs 消费后复位,
     /// 翻转 `Workspace::title_bars` 并重算几何(会改行数 → 必发 window_change)。
@@ -1288,6 +1295,11 @@ pub fn build_ui(
             sessions: frame.sessions,
         },
     );
+    // F401:联动 sshd 的危险确认。画在隧道浮层之后 —— 启动请求可能就是从
+    // 浮层发出的,确认框得盖在它上面。
+    if ui_state.host_sshd_consent.is_some() {
+        host_sshd_consent::show(ctx, &mut ui_state.host_sshd_consent_reply);
+    }
     // F53:内置编辑器。排在确认框之后 —— 确认框是模态,该盖在编辑器上面。
     actions.editor = editor_window::show(ctx, t, editor);
     // F46-a:迁移包弹窗。排在编辑器之后 —— 它是从菜单发起的模态,该盖在
