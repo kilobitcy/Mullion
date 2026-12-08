@@ -12,6 +12,30 @@ use crate::model::{SessionId, SessionRecord};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TunnelId(pub u64);
 
+/// FNV-1a 64。**不得换实现**:隐藏隧道 id 要在不同进程、不同版本间一致(跨实例发现靠它)。
+pub fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl TunnelId {
+    /// F402:最高位为 1 的 id 区间保留给「隐藏隧道」(不进库、不进列表、不进迁移包)。
+    pub const HIDDEN_BIT: u64 = 1 << 63;
+
+    pub fn is_hidden(self) -> bool {
+        self.0 & Self::HIDDEN_BIT != 0
+    }
+
+    /// 由节点键确定性导出。同一节点键永远得到同一个 id。
+    pub fn hidden_for(node_key: &str) -> Self {
+        TunnelId(fnv1a64(node_key) | Self::HIDDEN_BIT)
+    }
+}
+
 /// 转发类型及其**该类型才有**的字段。
 ///
 /// 用带数据枚举而非「一个 kind 字段 + 一堆可选字段」,是为了让设计 D5/D12
@@ -120,6 +144,27 @@ mod tests {
         Auth, AuthKind, Connection, Identity, Protocol, SessionRecord, TerminalPrefs,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_hidden_id_is_stable_across_runs_and_lives_in_the_reserved_half() {
+        // 钉死数值:换哈希实现会让「同机另一实例认同一节点」静默失效,这条要当场红
+        assert_eq!(fnv1a64("ubuntu@192.168.1.77:22"), 0xa882_4973_f977_5c86);
+        let id = TunnelId::hidden_for("chenyu@example.com:2222");
+        assert_eq!(id.0, 0xf9f6_f801_3e61_5820);
+        assert!(id.is_hidden());
+        assert_eq!(id, TunnelId::hidden_for("chenyu@example.com:2222"));
+    }
+
+    #[test]
+    fn different_nodes_get_different_hidden_ids_and_normal_ids_are_never_hidden() {
+        assert_ne!(
+            TunnelId::hidden_for("a@h:22"),
+            TunnelId::hidden_for("b@h:22")
+        );
+        for n in [1u64, 2, 999, u32::MAX as u64, (1 << 63) - 1] {
+            assert!(!TunnelId(n).is_hidden(), "{n}");
+        }
+    }
 
     /// 只为让测试能产出真实的 `[[tunnel]]` 数组形态,不进生产代码。
     #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
