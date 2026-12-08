@@ -888,5 +888,5 @@ cargo fmt --check
 - §2 第 0 步(节点键)→ Task 4;第 2 步公钥校验 → Task 4;第 8 步自检分类 → Task 4。其余步骤 → B/C。
 - §3 集合口径、「重连不复活」、周期对账 → Task 5。「冲突判据」纯函数 → **未覆盖**,归 C(依赖节点配置文件格式,届时一并定)。
 - 设计 §5「端口顺延」测试 → B(依赖 Task 1 的「被拒立即 Failed」)。
-- 占位符扫描:无 TBD。Task 4 内保留了一条给执行者的更正说明(`closed by remote host` 的归类),已写明正确断言。
+- 占位符扫描:无 TBD。Task 4 中 `closed by remote host` 归 NotListening 已直接写进断言。
 - 类型一致性:`TunnelId::hidden_for/is_hidden`(Task 2)被 Task 3/4/5 使用;`fnv1a64` 在 store 公开并被 `node_tag` 使用;`PaneId=u64`、`Phase/Leave/BeginError/WinLinks` 方法名在 Task 5 测试与实现一致。
