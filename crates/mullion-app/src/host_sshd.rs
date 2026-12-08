@@ -113,6 +113,29 @@ pub fn others_live(others: &[mullion_store::OtherTunnel]) -> usize {
         .count()
 }
 
+/// F401 复核 3.1:本实例自己的心跳断档超过宽限期 = 刚从睡眠/休眠里醒(或事件
+/// 循环卡过)。整机一起睡的,别的实例的状态文件此刻同样过期,但它们只是还没
+/// 轮到续命 —— 这时读别的实例会把活人判死、停掉它们在用的 sshd。
+/// 秒数是墙钟(`now_secs`):睡眠期间墙钟一定走,`Instant` 不保证。
+pub fn heartbeat_gap_exceeds_grace(last_beat_secs: i64, now_secs: i64) -> bool {
+    now_secs.saturating_sub(last_beat_secs) > mullion_store::ALIVE_GRACE_SECS
+}
+
+/// F401 复核 3.1:判停 sshd 前「读别的实例」这一步要不要先跳过(本轮 Keep)。
+/// - 自己的心跳还停在睡前(心跳还没来得及跑)→ 跳过;
+/// - 心跳刚发现过断档(`woke_at_secs`)→ 再跳一个宽限期,等别的实例都续过命。
+///
+/// 跳过的代价只是 sshd 晚停一会儿;误判的代价是停掉别人在用的 sshd。
+pub fn others_unreliable_after_gap(
+    last_beat_secs: i64,
+    woke_at_secs: Option<i64>,
+    now_secs: i64,
+) -> bool {
+    heartbeat_gap_exceeds_grace(last_beat_secs, now_secs)
+        || woke_at_secs
+            .is_some_and(|w| now_secs.saturating_sub(w) <= mullion_store::ALIVE_GRACE_SECS)
+}
+
 /// `start_tunnel` 遇到联动隧道时的第一步判定。纯函数。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -445,5 +468,30 @@ mod tests {
             o(4, S::Connecting, true),
         ];
         assert_eq!(others_live(&others), 3);
+    }
+
+    /// 复核 3.1:睡醒后本实例先于别的实例续命,不能把它们判死。宽限期写死 45 秒
+    /// (不用 `ALIVE_GRACE_SECS`:拿常量断言常量钉不住任何东西)。
+    ///
+    /// 自证会变红:`>` 换成 `>=`(45 秒那条);去掉 `woke_at_secs` 那一支
+    /// (心跳刚跑过、醒后 30 秒那条);`<=` 换成 `<`(醒后整 45 秒那条)。
+    #[test]
+    fn reading_other_instances_waits_out_a_heartbeat_gap() {
+        let t = 1_000_000;
+        // 平时:心跳 15 秒一次,不跳。
+        assert!(!others_unreliable_after_gap(t - 15, None, t));
+        assert!(
+            !others_unreliable_after_gap(t - 45, None, t),
+            "整 45 秒还算活着"
+        );
+        // 刚醒、心跳还没跑:自己断档了,跳。
+        assert!(others_unreliable_after_gap(t - 46, None, t));
+        assert!(others_unreliable_after_gap(t - 3600, None, t));
+        // 心跳已经跑过(记下了醒的时刻),宽限期内继续跳,过了才读。
+        assert!(others_unreliable_after_gap(t - 1, Some(t - 30), t));
+        assert!(others_unreliable_after_gap(t - 1, Some(t - 45), t));
+        assert!(!others_unreliable_after_gap(t - 1, Some(t - 46), t));
+        assert!(heartbeat_gap_exceeds_grace(t - 46, t));
+        assert!(!heartbeat_gap_exceeds_grace(t - 45, t));
     }
 }

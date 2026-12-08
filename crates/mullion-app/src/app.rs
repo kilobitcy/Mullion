@@ -2634,6 +2634,12 @@ pub struct App {
     retiring: Vec<(crate::host_sshd::Token, tokio::task::JoinHandle<()>)>,
     /// F401 复核 R-2:停 sshd 失败只报一次的闩。
     host_sshd_stop_failure: crate::host_sshd::StopFailure,
+    /// F401 复核 3.1:上一次写心跳的**墙钟**秒数(`heartbeat_at` 是 `Instant`,
+    /// 睡眠期间不保证走)。判停 sshd 前看它断没断档。
+    beat_wall_secs: i64,
+    /// F401 复核 3.1:心跳发现自己断档(睡醒)的墙钟秒数。其后一个宽限期内
+    /// 不读别的实例判停 sshd,见 `host_sshd::others_unreliable_after_gap`。
+    woke_at_secs: Option<i64>,
     /// F338:上一次发布出去的本实例隧道表。「没变就不重写」的比较基准;
     /// `None` = 还没发布过。
     tunnel_published: Option<
@@ -3539,6 +3545,8 @@ impl App {
             host_sshd_ledger: Default::default(),
             retiring: Vec::new(),
             host_sshd_stop_failure: Default::default(),
+            beat_wall_secs: mullion_store::now_secs(),
+            woke_at_secs: None,
             tunnel_published: None,
             tunnel_others_read_at: Instant::now(),
             tunnel_autostart: None,
@@ -4582,10 +4590,15 @@ impl App {
             return;
         }
         self.heartbeat_at = Instant::now();
+        let now = mullion_store::now_secs();
+        // F401 复核 3.1:心跳断档 = 刚睡醒,记下来;判停 sshd 据此先等别的实例续命。
+        if crate::host_sshd::heartbeat_gap_exceeds_grace(self.beat_wall_secs, now) {
+            self.woke_at_secs = Some(now);
+        }
+        self.beat_wall_secs = now;
         let Some(dir) = crate::shell::store::config_dir() else {
             return;
         };
-        let now = mullion_store::now_secs();
         if let Err(e) = mullion_store::touch_alive(&dir, &self.instance_id, now) {
             log::debug!(target: "mullion", "心跳写入失败: {e}");
         }
@@ -4667,9 +4680,37 @@ impl App {
             mark_ui_dirty!(self.ui_dirty);
             self.request_ui_redraw();
         }
+        // F401 复核 2.1:库里没了的在跑隧道一律停。放在判停之前:停下的联动隧道
+        // 走收尾、release 后自己会再判一次。
+        self.stop_tunnels_gone_from_store();
         // F401:每个周期都判(不只是变了才判):崩溃实例的状态文件过了宽限期
         // 才消失,那一刻 `others` 不一定和上次不同。
         self.evaluate_host_sshd();
+    }
+
+    /// F401 复核 2.1:运行表与库对账。库内容可能在本实例不知情时变掉 ——
+    /// 别的实例删了隧道后本实例重读(每个 mutator 写前 + 窗口拿焦点 + 导出包前)、
+    /// 迁移包导入后重开库。这些入口有几十处,逐个挂是列举式清单(漏一处零报错),
+    /// 所以挂在 F338 周期上:每 15 秒(隧道页看得见时 2 秒)一次,所有入口最晚
+    /// 一个周期内被追上。O(运行表 × 库) 的内存比较,不碰 IO,也不是每帧(T3)。
+    ///
+    /// 库没打开(解锁框开着 / 导入后重开失败)时不对账:不知道库里有什么,
+    /// 不能据此停隧道。
+    fn stop_tunnels_gone_from_store(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let gone =
+            crate::tunnels::running_but_gone_from_store(&self.tunnels.snapshot(), store.tunnels());
+        if gone.is_empty() {
+            return;
+        }
+        for id in gone {
+            log::info!(target: "mullion", "隧道 {} 的记录已不在库里,停掉它", id.0);
+            self.forget_tunnel_autostart(id);
+            self.stop_tunnel(id);
+        }
+        self.publish_tunnel_state(false);
     }
 
     /// F338:隧道页看得见时,下一次读别的实例状态的时刻。
@@ -13782,10 +13823,9 @@ impl App {
     /// (平时 15 秒一次,所以崩溃实例留下的 sshd 最晚在一个周期内被补停)、退出前。
     /// 没认领过就只看一眼标记文件,零 SCM 查询;认领过也只查一次。不在每帧调用(T3)。
     fn evaluate_host_sshd(&mut self) {
-        // 复核 F-1:库没打开(解锁框还开着 / 打开失败)时本实例的事实不全,一律不动。
-        if self.store.is_none() {
-            return;
-        }
+        // 复核 3.6:不看库开没开。判据全在账本(内存)、别的实例发布的联动位、
+        // 标记文件与 SCM 里,没有一项来自库 —— 库置空期间(导入后重开失败)
+        // 照样要在 release/退出时判停。
         let Some(dir) = crate::shell::store::config_dir() else {
             return;
         };
@@ -13806,6 +13846,21 @@ impl App {
         // 已知残余竞态(登记,不修):现读与 SCM 停止之间不是原子的 —— 别的实例恰在
         // 这几毫秒里认领并启动联动隧道、状态文件还没写出,仍会被停;它的回连会经
         // F393 报在隧道行上,重启那条隧道即可恢复。
+        // 同族(复核 3.7):`stop()` 只是发出停止控制,服务随后处于 STOP_PENDING;
+        // 此刻(本实例或别的实例)再启动联动隧道,`StartServiceW` 可能返回 1056
+        // (ERROR_SERVICE_ALREADY_RUNNING)被当成 `AlreadyRunning` —— 不认领、
+        // 提示「原本就在运行」,随后 sshd 停稳,隧道回连失败(同样经 F393 报出),
+        // 重启那条隧道即可恢复。
+        //
+        // 复核 3.1:自己刚睡醒(心跳断档)时别的实例也还没续命,现读会把活人判死。
+        // 本轮 Keep,等宽限期过了的下一周期再判。
+        if crate::host_sshd::others_unreliable_after_gap(
+            self.beat_wall_secs,
+            self.woke_at_secs,
+            mullion_store::now_secs(),
+        ) {
+            return;
+        }
         let others =
             mullion_store::read_other_tunnels(&dir, &self.instance_id, mullion_store::now_secs());
         let others_live = crate::host_sshd::others_live(&others);
@@ -17305,6 +17360,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // 它们带的是 `SessionDraft`/`SessionId`,类型不同,挤在一起只能靠
                 // 运行时判别,而两类对象删错了的后果并不一样。
                 if let Some(id) = self.ui.tunnel_delete_request.take() {
+                    // F401 复核 2.1:先停再删(与删会话同构)。记录一删,这条隧道在界面上
+                    // 就再也没有停止入口,而它照样 listen、照样攥着 sshd 凭据。
+                    self.stop_tunnel(id);
+                    self.publish_tunnel_state(false);
                     if let Some(store) = self.store.as_mut() {
                         match store.delete_tunnel(id).and_then(|_| store.save()) {
                             Ok(()) => {
@@ -27557,24 +27616,30 @@ mod tests {
         assert!(judge > changed);
     }
 
-    /// F401 复核 F-1/F-2/R-8:判定的次序就是安全性。
-    /// - 库没打开就不判(本实例事实不全);
+    /// F401 复核 F-2/R-8/3.1/3.6:判定的次序就是安全性。
+    /// - 不看库开没开(3.6:判据没有一项来自库,库置空期间 release/退出照样判);
     /// - 没认领 → 返回,零 SCM;
     /// - 本实例有存活联动 → 返回;
+    /// - 自己刚睡醒(心跳断档)→ 返回,别的实例还没来得及续命(3.1);
     /// - 别的实例**现读**(不用 `self.tunnel_others` 那份最长 15 秒前的缓存),有存活联动 → 返回;
     /// - 最后才查 SCM。
     ///
-    /// 自证会变红:删掉 `self.store.is_none()` 那句;把 `read_other_tunnels(` 换回
+    /// 自证会变红:加回 `self.store.is_none()` 早退;删掉 `others_unreliable_after_gap`
+    /// 那句或挪到 `read_other_tunnels(` 之后;把 `read_other_tunnels(` 换回
     /// `&self.tunnel_others`;或把 `host_sshd::state()` 挪到短路之前。
     #[test]
     fn sshd_is_judged_on_fresh_facts_and_the_scm_is_asked_last() {
         let body = body_of(prod_src(), "fn evaluate_host_sshd(");
         let pos = |s: &str| body.find(s).unwrap_or_else(|| panic!("判定缺 {s}"));
+        assert!(
+            !body.contains("self.store"),
+            "判停又看库了 —— 库置空期间 release/退出不判停,sshd 留着"
+        );
         let order = [
-            pos("if self.store.is_none() {"),
             pos("is_claimed(&dir)"),
             pos("if !claimed {"),
             pos("if own_live > 0 {"),
+            pos("        if crate::host_sshd::others_unreliable_after_gap(\n            self.beat_wall_secs,\n            self.woke_at_secs,\n            mullion_store::now_secs(),\n        ) {\n            return;\n        }"),
             pos("mullion_store::read_other_tunnels("),
             pos("if others_live > 0 {"),
             pos("crate::host_sshd::state()"),
@@ -27587,6 +27652,64 @@ mod tests {
             !body.contains("self.tunnel_others"),
             "判定用了缓存的别的实例状态 —— 别的实例刚起的联动隧道看不见,误停"
         );
+    }
+
+    /// F401 复核 3.1:睡醒的判据要在心跳**刷新墙钟之前**算 —— 先刷新再比,
+    /// 断档永远是 0,`woke_at_secs` 永远记不上。
+    ///
+    /// 自证会变红:把 `self.beat_wall_secs = now;` 挪到判断之前;或删掉判断。
+    #[test]
+    fn the_heartbeat_notices_its_own_gap_before_refreshing_the_wall_clock() {
+        let body = body_of(prod_src(), "fn tick_heartbeat(");
+        let pos = |s: &str| body.find(s).unwrap_or_else(|| panic!("心跳缺 {s}"));
+        let judge = pos("crate::host_sshd::heartbeat_gap_exceeds_grace(self.beat_wall_secs, now)");
+        let mark = pos("self.woke_at_secs = Some(now);");
+        let refresh = pos("self.beat_wall_secs = now;");
+        let early = pos("let Some(dir) = crate::shell::store::config_dir() else {");
+        assert!(
+            judge < mark && mark < refresh && refresh < early,
+            "断档判据次序错了,或被配置目录早退挡住"
+        );
+    }
+
+    /// F401 复核 2.1:删隧道先停隧道(与删会话同构)。只删记录 = 运行中的隧道在
+    /// 界面上再无停止入口,Ledger 恒 >0,sshd 永不停,节点保有执行权。
+    ///
+    /// 自证会变红:删掉删除分支里的 `self.stop_tunnel(id);`,或挪到 `delete_tunnel` 之后。
+    #[test]
+    fn deleting_a_tunnel_stops_it_before_dropping_the_record() {
+        let src = prod_src();
+        let del = &src[src
+            .find("if let Some(id) = self.ui.tunnel_delete_request.take() {")
+            .expect("找不到删除隧道分支")..];
+        let del = &del[..del.find("tunnel_stop_request").expect("锚点变了")];
+        let stop = del.find("self.stop_tunnel(id);").expect("删隧道没停隧道");
+        let drop = del.find("store.delete_tunnel(id)").expect("锚点变了");
+        assert!(stop < drop, "先删记录后停 —— 删失败以外的路径都晚了");
+    }
+
+    /// F401 复核 2.1:库里没了的在跑隧道(别的实例删了后重读、导入包重开库)
+    /// 要在 F338 周期上对账停掉,且在判停 sshd 之前、在「变了才」的 if 块外。
+    /// 纯层判据见 `tunnels::tests::a_running_tunnel_whose_record_is_gone_is_stopped`。
+    ///
+    /// 自证会变红:删掉 tick 里的对账调用;或对账体里不再 `stop_tunnel`。
+    #[test]
+    fn tunnels_gone_from_the_store_are_stopped_on_every_others_read() {
+        let tick = body_of(prod_src(), "fn tick_tunnel_others(");
+        let rec = tick
+            .find("self.stop_tunnels_gone_from_store();")
+            .expect("F338 周期没对账 —— 库里消失的隧道永远停不掉");
+        let judge = tick.find("self.evaluate_host_sshd();").expect("锚点变了");
+        let changed = tick
+            .find("if others != self.tunnel_others {")
+            .expect("锚点变了");
+        assert!(changed < rec && rec < judge);
+        assert!(!body_of(&tick[changed..], "if others").contains("stop_tunnels_gone_from_store"));
+        let body = body_of(prod_src(), "fn stop_tunnels_gone_from_store(");
+        assert!(body.contains(
+            "crate::tunnels::running_but_gone_from_store(&self.tunnels.snapshot(), store.tunnels())"
+        ));
+        assert!(body.contains("self.stop_tunnel(id);"), "对账只算不停");
     }
 
     /// F401 复核 R-2:停 sshd 失败只在首次报错(闩见 `host_sshd::StopFailure`)。

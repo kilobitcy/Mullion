@@ -180,6 +180,22 @@ pub fn tunnels_to_stop_on_session_delete(
         .collect()
 }
 
+/// F401 复核 2.1:运行表里有、库里已经没有的隧道 —— 要停的那些。
+///
+/// 库内容会在本实例不知情时变掉:别的实例删了隧道后本实例重读、迁移包导入
+/// 重开库。记录一没,界面上就再也找不到这条隧道的停止入口,而它照样
+/// listen / 照样攥着 sshd 凭据(Ledger 恒 >0、sshd 永不停)。
+pub fn running_but_gone_from_store(
+    running: &[(TunnelId, TunnelState)],
+    records: &[TunnelRecord],
+) -> Vec<TunnelId> {
+    running
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !records.iter().any(|r| r.id == *id))
+        .collect()
+}
+
 /// F338:把本实例的运行表转成要对外发布的形状。`Stopped` 不发布 —— 它表示
 /// 已经不占端口。按 id 升序,保证「没变就不重写」的比较稳定。
 ///
@@ -962,6 +978,44 @@ mod tests {
             "只停这条会话名下、且确实在跑的那些"
         );
         assert!(tunnels_to_stop_on_session_delete(SessionId(9), &tunnels, &running).is_empty());
+    }
+
+    /// F401 复核 2.1:库里没了的在跑隧道一律停;库里还在的、库里有但没在跑的都不碰。
+    ///
+    /// 自证会变红:把 `!records...any(..)` 的 `!` 去掉(返回 `[1]` 而非 `[3]`);
+    /// 或改成遍历 `records`(多出没在跑的 2、漏掉 3)。
+    #[test]
+    fn a_running_tunnel_whose_record_is_gone_is_stopped() {
+        fn rec(id: u64) -> TunnelRecord {
+            TunnelRecord {
+                id: TunnelId(id),
+                session_id: SessionId(7),
+                listen_port: 3306,
+                name: String::new(),
+                note: String::new(),
+                autostart: false,
+                kind: mullion_store::TunnelKind::Local {
+                    target_host: "db".into(),
+                    target_port: 3306,
+                    expose: false,
+                },
+            }
+        }
+        let records = vec![rec(1), rec(2)];
+        let running = vec![
+            (TunnelId(1), TunnelState::Running),
+            (TunnelId(3), TunnelState::Connecting),
+        ];
+        assert_eq!(
+            running_but_gone_from_store(&running, &records),
+            vec![TunnelId(3)]
+        );
+        assert!(running_but_gone_from_store(&running[..1], &records).is_empty());
+        assert_eq!(
+            running_but_gone_from_store(&running, &[]),
+            vec![TunnelId(1), TunnelId(3)],
+            "库整个空了(导入了一份没有隧道的包)= 全停"
+        );
     }
 
     /// 「本机目标连不上」只在隧道**运行中**时有意义:一旦掉线重连/停止,那条
