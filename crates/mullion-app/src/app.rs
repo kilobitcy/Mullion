@@ -19309,12 +19309,15 @@ fn connected_win_panes(tabs: &Tabs<TabContent>) -> std::collections::BTreeSet<u6
             let g = t.ws.generation();
             t.ws.panes()
                 .iter()
-                .filter(|p| {
-                    p.status == crate::shell::workspace::PaneStatus::Live && !p.host_pending
-                })
+                .filter(|p| pane_is_connected(p))
                 .map(move |p| crate::win_link::pane_key(g, p.id.0))
         })
         .collect()
+}
+
+/// F402:「已连接」判据的唯一一份(`connected_win_panes` 与 `connected_win_panes_of` 共用)。
+fn pane_is_connected(p: &PaneState) -> bool {
+    p.status == crate::shell::workspace::PaneStatus::Live && !p.host_pending
 }
 
 /// F337:逐标签结算待办。`viewer` = 窗口有焦点 **且** 是活动标签 → 该标签的焦点 pane。
