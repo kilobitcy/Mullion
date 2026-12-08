@@ -356,6 +356,11 @@ impl Flow {
                     .abort("节点记录的 Windows 主机指纹与当前不符;请先关闭连接再重新开启".into()),
                 SelfCheck::Other(s) => self.abort(format!("自检失败:{s}")),
             },
+            // 隧道 Running 之后断了:流程还在 Opening,不终止就永远等下去
+            (
+                Stage::NodeInstall | Stage::SelfCheck { .. } | Stage::Ensure { reauth: true },
+                Ev::TunnelFailed(msg),
+            ) => self.abort(format!("隧道已断开:{msg}")),
             // 阶段对不上的事件 = 过期回调
             _ => Act::Idle,
         }
@@ -667,6 +672,43 @@ mod tests {
         );
         let a = f.on(Ev::SelfChecked(SelfCheck::KeyNotAuthorized));
         assert!(matches!(a, Act::Abort { .. }), "{a:?}");
+    }
+
+    /// F-3:隧道起来之后(节点装配 / 自检 / 自检后的再授权)隧道断了,不许吞成 Idle ——
+    /// 否则流程永远挂在 Opening 等一个不会来的事件。
+    #[test]
+    fn tunnel_failure_after_running_aborts_in_every_later_stage() {
+        let want = Act::Abort {
+            reason: "隧道已断开:连接被重置".into(),
+        };
+        let fail = || Ev::TunnelFailed("连接被重置".into());
+
+        // NodeInstall
+        let (mut f, _) = Flow::start(ctx());
+        f.on(Ev::NodeKey(Ok(NODE_PUB.into())));
+        f.on(probe(EnsureMode::Skip, Some(HOST_PUB)));
+        f.on(no_cfg());
+        f.on(Ev::WindowsReady(Ok(HOST_PUB.into())));
+        f.on(Ev::HelpersReady(Ok(())));
+        assert!(matches!(f.on(Ev::TunnelRunning), Act::InstallNode { .. }));
+        assert_eq!(f.on(fail()), want);
+        assert!(f.is_finished());
+
+        // SelfCheck
+        let (mut g, _) = Flow::start(ctx());
+        up_to_installed(&mut g);
+        assert_eq!(g.on(fail()), want);
+        assert!(g.is_finished());
+
+        // Ensure { reauth: true }
+        let (mut h, _) = Flow::start(ctx());
+        up_to_installed(&mut h);
+        assert!(matches!(
+            h.on(Ev::SelfChecked(SelfCheck::KeyNotAuthorized)),
+            Act::EnsureWindows { reauth: true, .. }
+        ));
+        assert_eq!(h.on(fail()), want);
+        assert!(h.is_finished());
     }
 
     #[test]
