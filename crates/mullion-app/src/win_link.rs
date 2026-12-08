@@ -1,7 +1,9 @@
 //! F402:一键开启 Windows 连接的纯判据与状态机。零 IO、零 async、零 UI 类型,可无头单测。
 //! 设计:`docs/superpowers/specs/2026-12-08-f402-one-click-windows-link-design.md`。
 
-use mullion_store::tunnel::fnv1a64;
+use std::collections::{BTreeMap, BTreeSet};
+
+use mullion_store::tunnel::{fnv1a64, TunnelId};
 
 /// 节点键:`user@host:port`,host 小写。取 pane 连接的**最终一跳**(跳板链不参与:
 /// 直连与经代理到达同一台机器必须是同一个键)。
@@ -98,6 +100,143 @@ pub fn classify_selfcheck(exit_code: i32, stdout: &str, stderr: &str) -> SelfChe
     } else {
         tail
     })
+}
+
+/// pane 的稳定标识。由 F402-B 映射到 App 里真实的 pane 句柄,这里只当不透明数字。
+pub type PaneId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Opening,
+    Open,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeginError {
+    /// 该节点已有链接(开启中或已开启)。
+    AlreadyThere,
+    /// 调用时刻该节点没有任何已连接的 pane。
+    NoPane,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// 还有别的 pane 在,继续保持。
+    Held,
+    /// 集合空了:调用方必须走停止漏斗停这条隧道。
+    Stop(TunnelId),
+    /// 没有这个节点的链接。
+    Unknown,
+}
+
+struct Link {
+    phase: Phase,
+    port: Option<u16>,
+    panes: BTreeSet<PaneId>,
+}
+
+/// 所有节点的 Windows 连接状态。**没有「加入 pane」的入口**:集合只在 `begin` 时一次定下,
+/// 此后只减不增,所以重连成功的 pane 不可能把执行权带回来。
+#[derive(Default)]
+pub struct WinLinks {
+    links: BTreeMap<String, Link>,
+}
+
+impl WinLinks {
+    pub fn begin(
+        &mut self,
+        node: &str,
+        connected: impl IntoIterator<Item = PaneId>,
+    ) -> Result<TunnelId, BeginError> {
+        if self.links.contains_key(node) {
+            return Err(BeginError::AlreadyThere);
+        }
+        let panes: BTreeSet<PaneId> = connected.into_iter().collect();
+        if panes.is_empty() {
+            return Err(BeginError::NoPane);
+        }
+        self.links.insert(
+            node.to_string(),
+            Link {
+                phase: Phase::Opening,
+                port: None,
+                panes,
+            },
+        );
+        Ok(TunnelId::hidden_for(node))
+    }
+
+    pub fn set_open(&mut self, node: &str, port: u16) {
+        if let Some(l) = self.links.get_mut(node) {
+            l.phase = Phase::Open;
+            l.port = Some(port);
+        }
+    }
+
+    pub fn phase(&self, node: &str) -> Option<Phase> {
+        self.links.get(node).map(|l| l.phase)
+    }
+
+    pub fn port(&self, node: &str) -> Option<u16> {
+        self.links.get(node).and_then(|l| l.port)
+    }
+
+    pub fn node_of(&self, id: TunnelId) -> Option<String> {
+        self.links
+            .keys()
+            .find(|k| TunnelId::hidden_for(k) == id)
+            .cloned()
+    }
+
+    /// pane 关闭 / 进入断线重连 / 换节点 / 所在标签关闭。
+    pub fn pane_left(&mut self, node: &str, pane: PaneId) -> Leave {
+        let Some(l) = self.links.get_mut(node) else {
+            return Leave::Unknown;
+        };
+        l.panes.remove(&pane);
+        if l.panes.is_empty() {
+            Leave::Stop(TunnelId::hidden_for(node))
+        } else {
+            Leave::Held
+        }
+    }
+
+    /// 调用方已经把这条隧道停了(或确认它已终止):移除链接。
+    pub fn stopped(&mut self, node: &str) {
+        self.links.remove(node);
+    }
+
+    /// 隐藏隧道自己进了 `Failed`(断即终止)。返回它属于哪个节点;只报一次。
+    pub fn tunnel_failed(&mut self, id: TunnelId) -> Option<String> {
+        let node = self.node_of(id)?;
+        self.links.remove(&node);
+        Some(node)
+    }
+
+    /// 周期对账:返回**必须停掉**的隐藏隧道 id ——
+    /// ① 集合已空却还在的链接(该停的入口没调,F401 教训);
+    /// ② 运行表里有、`WinLinks` 却不认识的保留区 id。
+    pub fn reconcile(&self, running: &[TunnelId]) -> Vec<TunnelId> {
+        let mut out: Vec<TunnelId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.panes.is_empty())
+            .map(|(k, _)| TunnelId::hidden_for(k))
+            .collect();
+        for id in running {
+            if id.is_hidden() && self.node_of(*id).is_none() && !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn force_empty_for_test(&mut self, node: &str) {
+        if let Some(l) = self.links.get_mut(node) {
+            l.panes.clear();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +345,93 @@ mod tests {
         assert_eq!(
             classify_selfcheck(255, "", "something unexpected"),
             SelfCheck::Other("something unexpected".into())
+        );
+    }
+    fn panes(ids: &[u64]) -> Vec<PaneId> {
+        ids.to_vec()
+    }
+
+    #[test]
+    fn begin_registers_the_node_with_the_panes_connected_at_that_moment() {
+        let mut l = WinLinks::default();
+        let id = l.begin("u@h:22", panes(&[1, 2])).unwrap();
+        assert_eq!(id, TunnelId::hidden_for("u@h:22"));
+        assert_eq!(l.phase("u@h:22"), Some(Phase::Opening));
+        assert_eq!(l.node_of(id).as_deref(), Some("u@h:22"));
+    }
+
+    #[test]
+    fn a_second_begin_for_the_same_node_is_refused() {
+        let mut l = WinLinks::default();
+        l.begin("u@h:22", panes(&[1])).unwrap();
+        assert_eq!(
+            l.begin("u@h:22", panes(&[2])),
+            Err(BeginError::AlreadyThere)
+        );
+    }
+
+    #[test]
+    fn begin_with_no_connected_pane_is_refused() {
+        let mut l = WinLinks::default();
+        assert_eq!(l.begin("u@h:22", panes(&[])), Err(BeginError::NoPane));
+    }
+
+    #[test]
+    fn the_link_is_held_until_the_last_pane_leaves_then_asks_to_stop() {
+        let mut l = WinLinks::default();
+        let id = l.begin("u@h:22", panes(&[1, 2])).unwrap();
+        l.set_open("u@h:22", 2222);
+        assert_eq!(l.pane_left("u@h:22", 1), Leave::Held);
+        assert_eq!(l.pane_left("u@h:22", 2), Leave::Stop(id));
+    }
+
+    #[test]
+    fn a_pane_that_reconnects_does_not_come_back_so_the_link_cannot_resurrect() {
+        let mut l = WinLinks::default();
+        let id = l.begin("u@h:22", panes(&[1])).unwrap();
+        l.set_open("u@h:22", 2222);
+        assert_eq!(l.pane_left("u@h:22", 1), Leave::Stop(id)); // 断线 → 关
+        l.stopped("u@h:22");
+        // 重连成功后没有任何入口把 pane 1 加回去;状态里也不再有这个节点
+        assert_eq!(l.phase("u@h:22"), None);
+        assert_eq!(l.pane_left("u@h:22", 1), Leave::Unknown);
+    }
+
+    #[test]
+    fn leaving_a_node_that_is_not_open_or_a_pane_that_was_never_in_it_is_a_noop() {
+        let mut l = WinLinks::default();
+        assert_eq!(l.pane_left("u@h:22", 1), Leave::Unknown);
+        l.begin("u@h:22", panes(&[1])).unwrap();
+        assert_eq!(
+            l.pane_left("u@h:22", 9),
+            Leave::Held,
+            "不在集合里的 pane 离开不影响"
+        );
+    }
+
+    #[test]
+    fn a_failed_tunnel_removes_the_link_and_reports_the_id_once() {
+        let mut l = WinLinks::default();
+        let id = l.begin("u@h:22", panes(&[1])).unwrap();
+        assert_eq!(l.tunnel_failed(id), Some("u@h:22".to_string()));
+        assert_eq!(l.tunnel_failed(id), None);
+        assert_eq!(l.phase("u@h:22"), None);
+    }
+
+    #[test]
+    fn reconcile_finds_empty_links_and_running_hidden_tunnels_nobody_owns() {
+        let mut l = WinLinks::default();
+        let a = l.begin("a@h:22", panes(&[1])).unwrap();
+        // 模拟「pane 集合空了却没人调停止」:直接清空
+        l.force_empty_for_test("a@h:22");
+        let stray = TunnelId::hidden_for("ghost@h:22");
+        let mut r = l.reconcile(&[a, stray, TunnelId(3)]);
+        r.sort();
+        let mut want = vec![a, stray];
+        want.sort();
+        assert_eq!(
+            r, want,
+            "空集合的链接与无主的隐藏隧道都要停;普通隧道不归这里管"
         );
     }
 }
