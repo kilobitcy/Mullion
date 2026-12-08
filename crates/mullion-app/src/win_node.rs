@@ -21,7 +21,7 @@ pub const KNOWN_REL: &str = ".ssh/known_hosts_mullion_win";
 /// `win` 工具安装位置(相对 `$HOME`)。
 pub const WIN_REL: &str = ".local/bin/win";
 /// 节点私钥(C2 单独生成;本脚本只引用、不创建)。
-const KEY_REL: &str = ".ssh/mullion-win_ed25519";
+pub(crate) const KEY_REL: &str = ".ssh/mullion-win_ed25519";
 /// 写 `win` 的 heredoc 分隔符;`win_tool` 里出现它就会提前截断,生成时拒绝。
 const WIN_EOF: &str = "MULLION_WIN_EOF";
 /// known_hosts 与配置 `HostKeyAlias` 共用的主机名。
