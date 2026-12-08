@@ -614,6 +614,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: 9222,
                 expose: false,
+                link_host_sshd: false,
             },
         };
         let mut local_fwd = remote(5, 1, 7000);

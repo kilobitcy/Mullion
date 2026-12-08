@@ -13698,6 +13698,7 @@ impl App {
                 target_host,
                 target_port,
                 expose,
+                ..
             } => mullion_ssh::tunnel::Forward::Remote {
                 bind: mullion_ssh::tunnel::remote_bind_address(expose),
                 port: rec.listen_port,

@@ -728,6 +728,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: 3000,
                 expose: false,
+                link_host_sshd: false,
             },
         ));
         assert!(l.starts_with("本地"), "实际: {l}");
@@ -1066,6 +1067,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: 3000,
                 expose: false,
+                link_host_sshd: false,
             },
         ));
         assert_eq!(r, "远端 :3306 → 127.0.0.1:3000");

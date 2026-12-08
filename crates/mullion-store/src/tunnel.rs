@@ -40,6 +40,11 @@ pub enum TunnelKind {
         /// 服务端可静默降级为仅回环 —— 协议应答只带端口,无法从本地判定(设计 D9)。
         #[serde(default)]
         expose: bool,
+        /// F401:启动这条隧道时同时启动本机(Windows)sshd,停止后一并停掉。
+        /// 默认 false。**不升 schema**:旧客户端读-改-写会丢掉这个字段,退化成普通 `-R`,
+        /// 这是偏安全的方向(sshd 不会被意外拉起),有意接受。
+        #[serde(default)]
+        link_host_sshd: bool,
     },
     /// `-D`:本机 SOCKS5 代理,目标由每条连接自己携带,故无固定目标。
     /// **恒绑回环**:开放的无认证代理与「暴露一个已知目标」是两类风险(设计 D5)。
@@ -70,6 +75,19 @@ pub struct TunnelRecord {
     /// 平铺进 `[[tunnel]]`,不额外产生一层 table。
     #[serde(flatten)]
     pub kind: TunnelKind,
+}
+
+impl TunnelRecord {
+    /// F401:这条隧道是否联动本机 sshd。只有 `Remote` 可能为真。
+    pub fn links_host_sshd(&self) -> bool {
+        matches!(
+            self.kind,
+            TunnelKind::Remote {
+                link_host_sshd: true,
+                ..
+            }
+        )
+    }
 }
 
 /// 解析隧道要拨的会话。**悬垂必须硬失败**,不返回 `None`、不跳过、不回落到
@@ -123,6 +141,47 @@ mod tests {
                 expose: false,
             },
         }
+    }
+
+    /// F401:旧配置没有这个字段,读出来必须是 false —— 默认不联动 sshd。
+    #[test]
+    fn a_remote_tunnel_without_the_field_does_not_link_host_sshd() {
+        let text = r#"
+[[tunnel]]
+id = 3
+session_id = 7
+listen_port = 2222
+kind = "remote"
+target_host = "127.0.0.1"
+target_port = 22
+"#;
+        let w: Wrap = toml::from_str(text).unwrap();
+        assert!(!w.tunnel[0].links_host_sshd());
+    }
+
+    /// F401:写下去再读回来字段不丢(迁移包/云备份走的就是这条序列化路径)。
+    #[test]
+    fn link_host_sshd_round_trips() {
+        let mut t = local();
+        t.kind = TunnelKind::Remote {
+            target_host: "127.0.0.1".into(),
+            target_port: 22,
+            expose: false,
+            link_host_sshd: true,
+        };
+        let text = toml::to_string(&Wrap {
+            tunnel: vec![t.clone()],
+        })
+        .unwrap();
+        let back: Wrap = toml::from_str(&text).unwrap();
+        assert_eq!(back.tunnel[0], t);
+        assert!(back.tunnel[0].links_host_sshd());
+    }
+
+    /// 只有 Remote 才可能联动 —— Local/Dynamic 在类型上就没有这个字段。
+    #[test]
+    fn only_remote_can_link_host_sshd() {
+        assert!(!local().links_host_sshd());
     }
 
     #[test]

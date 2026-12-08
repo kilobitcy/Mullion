@@ -433,6 +433,7 @@ fn fixture(scene: &str) -> Fixture {
                             target_host: "127.0.0.1".into(),
                             target_port: 3000,
                             expose: true,
+                            link_host_sshd: false,
                         },
                     ),
                     t(3, 1, 1080, TunnelKind::Dynamic),

@@ -2041,6 +2041,7 @@ mod tunnel_ui_tests {
                     target_host: "127.0.0.1".into(),
                     target_port: 3000,
                     expose: false,
+                    link_host_sshd: false,
                 },
             ),
             (3, TunnelKind::Dynamic),

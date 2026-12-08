@@ -90,6 +90,7 @@ impl TunnelEditorBuffer {
                 target_host,
                 target_port,
                 expose,
+                ..
             } => (
                 TunnelKindUi::Remote,
                 target_host.clone(),
@@ -154,6 +155,7 @@ pub fn build_tunnel_draft(buf: &TunnelEditorBuffer) -> Result<TunnelDraft, Strin
                     target_host,
                     target_port,
                     expose,
+                    link_host_sshd: false,
                 }
             }
         }
@@ -729,6 +731,7 @@ mod tests {
             target_host: "db".into(),
             target_port: 1,
             expose: false,
+            link_host_sshd: false,
         }
     }
 
@@ -847,6 +850,7 @@ mod tests {
                     ref target_host,
                     target_port,
                     expose,
+                    ..
                 } => !expect_local && target_host == "db.internal" && target_port == 3306 && expose,
                 TunnelKind::Dynamic => false,
             };
@@ -941,6 +945,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: 3000,
                 expose: true,
+                link_host_sshd: false,
             },
         };
         let buf = TunnelEditorBuffer::from_record(&rec);
