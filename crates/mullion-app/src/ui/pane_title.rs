@@ -61,6 +61,10 @@ pub struct TitleView<'a> {
     pub ports: Option<(String, String)>,
     /// F337:这块 pane 响过铃而你还没看过。画成序号前的 `warn` 色实心点。
     pub attention: bool,
+    /// F402:右键菜单该给什么(`win_link::menu_state`)。
+    pub win_menu: crate::win_link::WinMenu,
+    /// F402:本 pane 的 Windows 连接标记。
+    pub win_mark: crate::win_link::WinMark,
 }
 
 /// ④:焦点分屏标题条上那层 accent 的不透明度。0.14 —— 够看出「这块亮一点」,
@@ -415,6 +419,16 @@ pub struct TitleAction {
     pub refresh_node: Option<PaneId>,
     /// F324:把 `.0` 那块拖到 `.1` 那块上松手 —— 请求两块换位。
     pub swap: Option<(PaneId, PaneId)>,
+    /// F402:右键菜单点了什么。`(pane, 动作)`,只是请求。
+    pub win_menu: Option<(PaneId, WinMenuPick)>,
+}
+
+/// F402:标题条右键菜单里的三个动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinMenuPick {
+    Start,
+    Cancel,
+    Close,
 }
 
 /// F324:标题条整条的拖动感知 id。同 `close_id` 显式给,测试靠它认人。
@@ -614,6 +628,31 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                 // 拖动中只有被拖者算 hovered,按住按钮时按钮的悬停高亮会消失。
                 let drag = (!v.drawer)
                     .then(|| ui.interact(full, drag_id(v.geom.id), egui::Sense::click_and_drag()));
+                // F402:次键菜单(只在标题条空白处;抽屉没有 `drag`,不提供入口)。
+                // 菜单文字不放图标字符(T9)。
+                if let Some(d) = &drag {
+                    if v.win_menu != crate::win_link::WinMenu::Hidden {
+                        d.context_menu(|ui| {
+                            use crate::win_link::WinMenu;
+                            let mut pick = |ui: &mut egui::Ui, label: &str, p: WinMenuPick| {
+                                if ui.button(label).clicked() {
+                                    action.win_menu = Some((v.geom.id, p));
+                                    ui.close_menu();
+                                }
+                            };
+                            match v.win_menu {
+                                WinMenu::Start => pick(ui, "开启 Windows 连接", WinMenuPick::Start),
+                                WinMenu::StartDisabled(why) => {
+                                    ui.add_enabled(false, egui::Button::new("开启 Windows 连接"))
+                                        .on_disabled_hover_text(why);
+                                }
+                                WinMenu::Cancel => pick(ui, "取消开启", WinMenuPick::Cancel),
+                                WinMenu::Close => pick(ui, "关闭 Windows 连接", WinMenuPick::Close),
+                                WinMenu::Hidden => {}
+                            }
+                        });
+                    }
+                }
                 // 按钮/国家格的矩形,拖动起点落在其中时作废这次拖动(见下)。
                 let mut click_rects: Vec<egui::Rect> = Vec::new();
                 let inner = full.shrink2(egui::vec2(8.0, 4.0));
@@ -830,6 +869,36 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                                 format!("分屏 {}/待办", v.index),
                                 r,
                             );
+                        }
+                        // F402:Windows 连接标记。painter 直接画在固定边长的格里
+                        // (同上面的待办点),不撑破标题条。None 不占位;只有
+                        // Opening 才要重绘(转圈),Open 静止零帧(T3)。
+                        if v.win_mark != crate::win_link::WinMark::None {
+                            let side = ui.spacing().interact_size.y * 0.75;
+                            let (r, resp) = ui
+                                .allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+                            match v.win_mark {
+                                crate::win_link::WinMark::Open => {
+                                    ui.painter().extend(crate::ui::icon::shapes(
+                                        r,
+                                        crate::ui::icon::Glyph::WinLink,
+                                        egui::Stroke::new(1.2, theme::c32(t.accent)),
+                                    ));
+                                    resp.on_hover_text("Windows 连接已开启");
+                                }
+                                crate::win_link::WinMark::Opening => {
+                                    ui.painter().add(crate::ui::icon::spinner(
+                                        r,
+                                        ui.input(|i| i.time),
+                                        egui::Stroke::new(1.5, theme::c32(t.accent)),
+                                    ));
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(100),
+                                    );
+                                    resp.on_hover_text("正在开启 Windows 连接");
+                                }
+                                crate::win_link::WinMark::None => {}
+                            }
                         }
                         if let Some(icon) = icon_of(v.appearance, v.project_icon) {
                             // ⑤:边长按内容区高度算,不写死 —— 见 `icon_side`。
@@ -1186,6 +1255,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 show(
@@ -1238,6 +1309,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             };
             view.geom.title_px.h = title_h;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1299,6 +1372,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             let _ = ctx.run(Default::default(), |ctx| {
                 show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -1366,6 +1441,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let _ = ctx.run(Default::default(), |ctx| {
             show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -1424,6 +1501,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         click_button_with(&views, which)
     }
@@ -1587,6 +1666,8 @@ mod tests {
             stats: wide_stats(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
@@ -1674,6 +1755,8 @@ mod tests {
             stats: wide_stats(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -1721,6 +1804,8 @@ mod tests {
                 stats: Vec::new(),
                 ports,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             let ctx = egui::Context::default();
             let t = crate::theme::MULLION_DARK;
@@ -1763,6 +1848,8 @@ mod tests {
             stats: Vec::new(),
             ports: Some(("CDP:9222".into(), "h".into())),
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -1800,6 +1887,8 @@ mod tests {
             stats: wide_stats(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -1866,6 +1955,8 @@ mod tests {
                 stats: crate::node_stats::with_spinner(wide_stats(), spinning),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             let t = crate::theme::MULLION_DARK;
             let ctx = egui::Context::default();
@@ -1917,6 +2008,8 @@ mod tests {
             stats: wide_stats(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let a = click_button_with(&views, country_id(PaneId(1)));
         assert_eq!(a.refresh_node, Some(PaneId(1)));
@@ -2027,6 +2120,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         let _ = ctx.run(Default::default(), |ctx| {
             show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -2077,6 +2172,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
         // 跑两帧:`Area` 默认 `fade_in`,第一帧 opacity 是 0,画的图形会被
         // painter 记成 `Shape::Noop`(egui-0.30 `painter.rs::Painter::add`),
@@ -2167,6 +2264,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             let _ = ctx.run(Default::default(), |ctx| {
                 show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -2238,6 +2337,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             // 显式推进时间,而不是像 `run_title` 那样跑两帧靠墙钟走时间:
             // 这条测试要比较**颜色**,`fade_in` 半路上的不透明度会把 RGB
@@ -2341,6 +2442,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
 
             let ctx = egui::Context::default();
@@ -2413,6 +2516,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }];
 
         let ctx = egui::Context::default();
@@ -2533,6 +2638,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
             let ctx = egui::Context::default();
             let t = crate::theme::MULLION_DARK;
@@ -2669,6 +2776,8 @@ mod tests {
                 stats: Vec::new(),
                 ports: None,
                 attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                win_mark: crate::win_link::WinMark::None,
             }];
 
             let ctx = egui::Context::default();
@@ -2765,6 +2874,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }
     }
 
@@ -3292,5 +3403,232 @@ mod tests {
             .iter()
             .all(|a| a.swap.is_none() && a.refresh_node.is_none()));
         assert!(!has_drop_cover(&r.mid, rect_of(&v[1].geom)));
+    }
+
+    // ---- F402 右键菜单与标记 ----
+
+    fn win_view(
+        menu: crate::win_link::WinMenu,
+        mark: crate::win_link::WinMark,
+    ) -> [TitleView<'static>; 1] {
+        let mut v = plain_view(geom_at(1, 0, 800), 1, false);
+        v.win_menu = menu;
+        v.win_mark = mark;
+        [v]
+    }
+
+    /// 输出里所有文字形状的 (文本, 外框)。
+    fn texts_of(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(s: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, acc)),
+                egui::Shape::Text(t) => {
+                    acc.push((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        out.shapes.iter().for_each(|c| walk(&c.shape, &mut acc));
+        acc
+    }
+
+    /// 次键点标题条空白处(250,10),再跑几帧让菜单画出来;返回 (ctx, 菜单帧输出)。
+    fn open_context_menu(views: &[TitleView<'_>]) -> (egui::Context, egui::FullOutput) {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let at = egui::pos2(250.0, 10.0);
+        let frame = |t: f64, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, &crate::theme::MULLION_DARK, views);
+                },
+            )
+        };
+        let btn = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame(0.0, vec![]);
+        let _ = frame(1.0, vec![]);
+        let _ = frame(1.5, vec![egui::Event::PointerMoved(at)]);
+        let _ = frame(2.0, vec![btn(true)]);
+        let _ = frame(2.1, vec![btn(false)]);
+        let _ = frame(2.2, vec![]);
+        let out = frame(2.3, vec![]);
+        (ctx, out)
+    }
+
+    /// 在菜单已开的 `ctx` 里点 `at`,返回期间出现过的 win_menu 动作。
+    fn click_in(ctx: &egui::Context, views: &[TitleView<'_>], at: egui::Pos2) -> TitleAction {
+        let mut out = TitleAction::default();
+        let btn = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        for (t, events) in [
+            (3.0, vec![egui::Event::PointerMoved(at)]),
+            (3.1, vec![btn(true)]),
+            (3.2, vec![btn(false)]),
+            (3.3, vec![]),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let a = show(ctx, &crate::theme::MULLION_DARK, views);
+                    if a.win_menu.is_some() {
+                        out = a;
+                    }
+                },
+            );
+        }
+        out
+    }
+
+    /// F402:次键点标题条 -> 菜单里有「开启 Windows 连接」,点它 -> 请求 Start。
+    ///
+    /// 自证会变红:删 `show` 里的 `d.context_menu(..)`;或 Start 分支不写 `action.win_menu`。
+    #[test]
+    fn right_click_on_the_title_bar_offers_start_and_clicking_it_asks_for_it() {
+        let v = win_view(
+            crate::win_link::WinMenu::Start,
+            crate::win_link::WinMark::None,
+        );
+        let (ctx, out) = open_context_menu(&v);
+        let item = texts_of(&out)
+            .into_iter()
+            .find(|(t, _)| t == "开启 Windows 连接")
+            .expect("次键后菜单里没有「开启 Windows 连接」")
+            .1;
+        let a = click_in(&ctx, &v, item.center());
+        assert_eq!(a.win_menu, Some((PaneId(1), WinMenuPick::Start)));
+    }
+
+    /// 取消/关闭两态各自的文案与动作。
+    #[test]
+    fn the_cancel_and_close_menu_items_map_to_their_picks() {
+        for (menu, label, pick) in [
+            (
+                crate::win_link::WinMenu::Cancel,
+                "取消开启",
+                WinMenuPick::Cancel,
+            ),
+            (
+                crate::win_link::WinMenu::Close,
+                "关闭 Windows 连接",
+                WinMenuPick::Close,
+            ),
+        ] {
+            let v = win_view(menu, crate::win_link::WinMark::None);
+            let (ctx, out) = open_context_menu(&v);
+            let item = texts_of(&out)
+                .into_iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("菜单里没有 {label}"))
+                .1;
+            let a = click_in(&ctx, &v, item.center());
+            assert_eq!(a.win_menu, Some((PaneId(1), pick)));
+        }
+    }
+
+    /// F402:`Hidden` 时次键后没有任何菜单项。
+    ///
+    /// 自证会变红:去掉 `v.win_menu != Hidden` 判断且 Hidden 分支给个按钮。
+    #[test]
+    fn a_hidden_menu_state_shows_no_menu_items() {
+        let v = win_view(
+            crate::win_link::WinMenu::Hidden,
+            crate::win_link::WinMark::None,
+        );
+        let (_, out) = open_context_menu(&v);
+        let texts = texts_of(&out);
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t.contains("Windows") || t == "取消开启"),
+            "Hidden 仍画出菜单项:{texts:?}"
+        );
+    }
+
+    /// F402:`StartDisabled` 画得出来但真点不出 action(`add_enabled(false)`,不只是变灰)。
+    ///
+    /// 自证会变红:把 `add_enabled(false, ..)` 改成 `ui.button` + 写 `action.win_menu`。
+    #[test]
+    fn a_disabled_start_item_is_drawn_but_cannot_be_clicked() {
+        let v = win_view(
+            crate::win_link::WinMenu::StartDisabled("先连上"),
+            crate::win_link::WinMark::None,
+        );
+        let (ctx, out) = open_context_menu(&v);
+        let item = texts_of(&out)
+            .into_iter()
+            .find(|(t, _)| t == "开启 Windows 连接")
+            .expect("禁用态也该画出菜单项")
+            .1;
+        let a = click_in(&ctx, &v, item.center());
+        assert_eq!(a.win_menu, None);
+    }
+
+    /// 抽屉没有 `drag`,不提供入口。
+    #[test]
+    fn a_drawer_title_bar_has_no_windows_menu() {
+        let mut v = win_view(
+            crate::win_link::WinMenu::Start,
+            crate::win_link::WinMark::None,
+        );
+        v[0].drawer = true;
+        let (_, out) = open_context_menu(&v);
+        assert!(!texts_of(&out).iter().any(|(t, _)| t == "开启 Windows 连接"));
+    }
+
+    /// T3:只有 `Opening` 要重绘(转圈),`Open`/`None` 静置零额外重绘。
+    ///
+    /// 自证会变红:把 `request_repaint_after` 挪到 `match` 之外无条件调用(Open/None 两条红);
+    /// 或删掉它(Opening 那条红)。
+    #[test]
+    fn only_the_opening_mark_asks_for_repaints() {
+        use crate::win_link::{WinMark, WinMenu};
+        let run = |mark: WinMark| {
+            let v = win_view(WinMenu::Hidden, mark);
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            let mut last = None;
+            for t in [0.0, 1.0, 1.1, 1.2, 1.3] {
+                last = Some(ctx.run(
+                    egui::RawInput {
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show(ctx, &crate::theme::MULLION_DARK, &v);
+                    },
+                ));
+            }
+            delay(&last.unwrap())
+        };
+        assert!(run(WinMark::Opening) <= std::time::Duration::from_millis(100));
+        assert_eq!(
+            run(WinMark::Open),
+            std::time::Duration::MAX,
+            "Open 在空转(T3)"
+        );
+        assert_eq!(
+            run(WinMark::None),
+            std::time::Duration::MAX,
+            "None 在空转(T3)"
+        );
     }
 }

@@ -5393,6 +5393,8 @@ mod tests {
             stats: Vec::new(),
             ports: None,
             attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            win_mark: crate::win_link::WinMark::None,
         }
     }
 

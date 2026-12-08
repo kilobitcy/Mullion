@@ -63,6 +63,8 @@ pub enum Glyph {
     Layers,
     /// 上右下左两支箭头:隧道管理器。
     Tunnel,
+    /// F402:显示器 —— 圆角屏 + 底部短横座。标记「这块 pane 的节点已开 Windows 连接」。
+    WinLink,
     /// 箭头落进托盘:导入。
     Import,
     /// 箭头从托盘出来:导出。
@@ -108,6 +110,7 @@ impl Glyph {
         Glyph::Terminal,
         Glyph::Layers,
         Glyph::Tunnel,
+        Glyph::WinLink,
         Glyph::Import,
         Glyph::Export,
         Glyph::Document,
@@ -349,6 +352,7 @@ pub fn shapes(rect: Rect, glyph: Glyph, stroke: Stroke) -> Vec<Shape> {
         Glyph::Terminal
         | Glyph::Layers
         | Glyph::Tunnel
+        | Glyph::WinLink
         | Glyph::Import
         | Glyph::Export
         | Glyph::Document
@@ -429,6 +433,21 @@ fn menu_shapes(c: egui::Pos2, h: f32, glyph: Glyph, stroke: Stroke) -> Vec<Shape
             line(vec![p(0.55, -0.8), p(1.0, -0.4), p(0.55, 0.0)]),
             seg(p(1.0, 0.4), p(-1.0, 0.4)),
             line(vec![p(-0.55, 0.0), p(-1.0, 0.4), p(-0.55, 0.8)]),
+        ],
+        // 圆角屏(去掉四角的折线,首尾同点)+ 底部一条短横座。
+        Glyph::WinLink => vec![
+            line(vec![
+                p(-0.8, -0.85),
+                p(0.8, -0.85),
+                p(1.0, -0.65),
+                p(1.0, 0.35),
+                p(0.8, 0.55),
+                p(-0.8, 0.55),
+                p(-1.0, 0.35),
+                p(-1.0, -0.65),
+                p(-0.8, -0.85),
+            ]),
+            seg(p(-0.5, 0.95), p(0.5, 0.95)),
         ],
         Glyph::Import => vec![
             tray(),

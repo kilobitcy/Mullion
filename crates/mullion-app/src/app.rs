@@ -16868,6 +16868,9 @@ impl ApplicationHandler<UserEvent> for App {
                                                     attention: ws
                                                         .pane(g.id)
                                                         .is_some_and(|p| p.attention),
+                                                    // Task 4 接线
+                                                    win_menu: crate::win_link::WinMenu::Hidden,
+                                                    win_mark: crate::win_link::WinMark::None,
                                                 }
                                             })
                                             .collect()
@@ -20401,6 +20404,7 @@ fn has_real_action(a: &crate::ui::UiActions) -> bool {
         || a.project_pick.is_some()
         || a.pick_project_pane.is_some()
         || a.refresh_node_pane.is_some()
+        || a.win_menu_pane.is_some()
         || a.swap_panes.is_some()
         || a.history.is_some()
         || a.pack.is_some()
@@ -26274,6 +26278,27 @@ mod tests {
             !body.contains("tokio::time::timeout"),
             "tick_node_stats 里不许再出现外套的 tokio::time::timeout —— \
              超时清理必须发生在 exec_with_timeout 内部,而不是靠外层 drop 整个 future"
+        );
+    }
+
+    /// **接线守护 / F402**:`has_real_action` 必须登记 `win_menu_pane`
+    /// (列举式门控:漏了 = 点标题条右键菜单「没反应」,egui 的 discard 趟静默吃掉这次点击)。
+    ///
+    /// 自证会变红:删 `|| a.win_menu_pane.is_some()`。
+    #[test]
+    fn the_title_bar_windows_menu_click_is_a_real_action() {
+        let src = include_str!("app.rs");
+        let (production, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("app.rs 的测试模块分界变了,这条测试的锚点失效了");
+        let after = production
+            .split("fn has_real_action(")
+            .nth(1)
+            .expect("找不到 has_real_action");
+        let body = &after[..after.find("\n}\n").expect("找不到 has_real_action 的结尾")];
+        assert!(
+            body.contains("a.win_menu_pane"),
+            "标题条右键菜单的点击会在 discard 趟被静默吃掉"
         );
     }
 
