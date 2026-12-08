@@ -1,6 +1,6 @@
 //! F402 §2 第 7 步:节点侧装配脚本生成器。纯函数,零 IO。
 //!
-//! 产出一段幂等 sh(经 exec 在节点上 `bash -s` 跑):安装 `~/.local/bin/win`、写
+//! 产出一段幂等 sh(经 exec 在节点上以 `bash -c <单引号转义后的脚本>` 跑):安装 `~/.local/bin/win`、写
 //! `~/.ssh/mullion-win.config` 与 `~/.ssh/known_hosts_mullion_win`。写文件一律同目录临时文件
 //! + `mv -f`;目标是符号链接时写到链接指向处(用户可能把 dotfiles 链到别处管理)。
 //!
