@@ -502,7 +502,9 @@ pub fn claude_md_snippet() -> &'static str {
      - `win launch <exe> [参数串] [目录]`:在用户桌面上起程序,返回 PID\n\
      - `win close <PID>`:关闭该进程的主窗口\n\
      - `win get <远端路径> <本地路径>`:从 Windows 取文件\n\
-     - `win put <本地路径> <远端路径>`:向 Windows 放文件\n"
+     - `win put <本地路径> <远端路径>`:向 Windows 放文件\n\
+     每次 `win` 调用都要重新握手:多条独立命令请写成一段脚本,一次 `win run` 执行;\
+     输出可能很长的命令自己过滤(如用 `Select-Object -Last` 只取末尾若干行)。\n"
 }
 
 #[cfg(test)]

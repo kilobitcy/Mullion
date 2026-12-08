@@ -94,6 +94,7 @@ win run 'Write-Output ok'
 需要在 Windows 上构建/运行/看界面时用 `win`(`win` 不带参数看用法)。命令是 PowerShell。
 - 起 GUI 用 `win launch`,看效果用 `win shot <PID> > /tmp/x.png` 再读图。
 - 文件用 `scp win:C:/path/file .`。
+- 每次 `win` 调用都要重新握手:多条独立命令写成一段脚本,一次 `win run` 执行;输出可能很长的命令自己过滤(如用 `Select-Object -Last` 只取末尾若干行)。
 - 隧道没开时 `win` 会连不上,这时直接告诉我,不要尝试别的途径。
 ```
 
