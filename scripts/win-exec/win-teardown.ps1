@@ -7,9 +7,15 @@ $Marker = 'mullion-win'
 $sddlBak = Join-Path $env:ProgramData 'ssh\sshd.sddl.mullion-bak'
 if (Test-Path $sddlBak) {
     sc.exe sdset sshd ((Get-Content $sddlBak -Raw).Trim()) | Out-Null
-    Remove-Item $sddlBak
-    Write-Host '已还原 sshd 服务权限'
-}
+    if ($LASTEXITCODE -eq 0) {
+        Remove-Item $sddlBak
+        Write-Host '已还原 sshd 服务权限'
+        $sddlRestored = $true
+    } else {
+        # 保留备份,便于手工 sc.exe sdset sshd <备份内容>
+        Write-Warning "sc sdset 还原失败(退出码 $LASTEXITCODE),备份保留在 $sddlBak,请手工还原"
+    }
+} else { $sddlRestored = $true }
 Stop-Service sshd -ErrorAction SilentlyContinue
 Set-Service sshd -StartupType Disabled -ErrorAction SilentlyContinue
 $cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
@@ -24,4 +30,8 @@ Get-ScheduledTask -TaskName 'MullionWin-*' -ErrorAction SilentlyContinue | Unreg
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:LOCALAPPDATA 'mullion-win')
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:TEMP 'mullion-win-*')
 if ($Uninstall) { Remove-WindowsCapability -Online -Name (Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*').Name | Out-Null }
-Write-Host '已撤销:sshd 服务权限还原、sshd 停止并禁用、配置还原、节点公钥移除、辅助件与残留计划任务删除'
+if ($sddlRestored) {
+    Write-Host '已撤销:sshd 服务权限还原、sshd 停止并禁用、配置还原、节点公钥移除、辅助件与残留计划任务删除'
+} else {
+    Write-Warning "已撤销其余项,但 sshd 服务权限【未】还原(备份仍在 $sddlBak),请手工处理"
+}

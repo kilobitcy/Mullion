@@ -85,7 +85,7 @@ win run 'Write-Output ok'
 - 隧道没开时 `win` 会连不上,这时直接告诉我,不要尝试别的途径。
 ```
 
-## 实测事实(2026-12-07,局域网节点 → Win11 build 26300 / OpenSSH 9.5p2 / PowerShell 5.1,PowerShell 7 也装着但默认 shell 是 5.1)
+## 实测事实(2026-12-07,手工操作所得,不含 F401 新装配脚本的 SDDL 授权与 Mullion 联动启停;局域网节点 → Win11 build 26300 / OpenSSH 9.5p2 / PowerShell 5.1,PowerShell 7 也装着但默认 shell 是 5.1)
 
 | 项目 | 结果 |
 |---|---|
@@ -99,7 +99,7 @@ win run 'Write-Output ok'
 | 连接复用 | 开 ControlMaster 时看门狗**失效**(会话进程随连接存活,查 stdout 管道状态也探不到),所以 `win` 强制不复用 |
 | 命令正常结束后的常驻进程 | **活不下来**,裸 ssh 也一样(Windows sshd 自己清)。adb server / gradle daemon 之类要常驻就用 `win launch` |
 | 窗口截图 | `PrintWindow`,被别的窗口挡住也能截到自身内容;最小化是黑图 |
-| 受限令牌启停 sshd | 授权(SDDL)后,普通权限(受限令牌)的进程可启动/停止/查询 sshd |
+| 受限令牌启停 sshd | 手工 `sc.exe sdset` 授权后,普通权限(受限令牌)的进程可启动/停止/查询 sshd(**新 `win-setup.ps1` 自动授权这一步尚未实机跑过**) |
 | 停 sshd 不断已有会话 | 停服务后已建立的会话仍在 |
 | 停隧道 | 会话立即断开,`win run` 起的进程树被看门狗清掉 |
 | 商店版应用 | `win launch notepad.exe` 返回的 PID 是启动壳,没有主窗口;用 `win windows` 找真窗口 |
@@ -111,6 +111,9 @@ win run 'Write-Output ok'
 - 计划任务拉起 `desktop.ps1` 用的是 `conhost --headless`,是否在所有 Win11 版本上都不闪窗未逐一验证。
 - 看门狗把 shell 自身放进 Job;若 shell 已在一个不允许嵌套的 Job 里,`win` 会在 stderr 告警
   `watchdog off`,此时中断不清树。
+- **`win-setup.ps1` / `win-teardown.ps1` 的 SDDL 授权与还原、Mullion 联动启停 sshd 均未经解析器与实机验证,首次运行需人工确认。**
+- **日常登录账户须在本机管理员组,且以该账户「以管理员身份运行」脚本。** 脚本授权的是提权进程的身份;若日常账户是标准用户、经 UAC 输入另一管理员账户凭据提权,授权会给错人,Mullion 恒报错误 5(脚本检测到身份不一致会直接中止;RDP 下取不到登录用户则只警告)。
+- Mullion 崩溃后由其他实例补停 sshd,最长约 60 秒(心跳宽限 45s + 轮询 15s)。
 - 系统更新重置服务权限后,启动隧道会报「无权启停 sshd」,重跑 `win-setup.ps1` 即可。
 - PowerShell 命令行有约 32K 字符上限,脚本经 base64 后膨胀约 1/3;超长脚本请先 scp 过去再执行。
 

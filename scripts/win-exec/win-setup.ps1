@@ -8,6 +8,12 @@ $Marker = 'mullion-win'
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw '请用「以管理员身份运行」的 PowerShell 执行' }
+# SID 前提:授权的是本提权进程的身份。若日常账户是标准用户、经 UAC 输入另一管理员凭据提权,会授权给错人
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$console = (Get-CimInstance Win32_ComputerSystem).UserName   # RDP 会话下可能为空
+if ($console) {
+    if ($console -ne $me) { throw "提权进程身份($me)不是交互登录用户($console):授权会给错人,Mullion 将恒报错误 5。请用日常登录账户(须在本机管理员组)『以管理员身份运行』本脚本" }
+} else { Write-Warning '取不到交互登录用户(可能是 RDP 会话),跳过身份一致性检查;请确认当前就是日常登录账户' }
 $parts = $PubKey.Trim() -split '\s+'
 if ($parts.Count -lt 2 -or $parts[0] -notmatch '^(ssh-|ecdsa-)') { throw "不像一把 OpenSSH 公钥: $PubKey" }
 # 注释字段统一换成标记,撤销时按它删
@@ -47,7 +53,8 @@ Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue 
 Set-Service sshd -StartupType Manual
 
 # 4b. 只给当前用户加 sshd 的启动/停止/查询权限(RP WP LC LO RC),让普通权限的 Mullion 能启停它
-# 假设:sc.exe sdshow 输出以 D:(DACL)开头,可能后接 S:(SACL)段;ACE 插在 D: 之后即落在 DACL 最前,不动 S: 段。
+# 假设:sc.exe sdshow 输出以 D:(DACL)开头,D: 与第一个 ACE 之间可能带标志(P/AI/AR 等,如 D:P( 、D:AI( ),可能后接 S:(SACL)段;
+# ACE 插在「D:标志」之后、第一个 ( 之前即落在 DACL 最前,标志原样保留,不动 S: 段。
 $sddlBak = Join-Path $env:ProgramData 'ssh\sshd.sddl.mullion-bak'
 $orig = (sc.exe sdshow sshd | Where-Object { $_ }) -join ''
 if ($orig -notmatch '^D:') { throw "sc sdshow 输出不以 D: 开头,不敢改: $orig" }
@@ -55,9 +62,15 @@ if (-not (Test-Path $sddlBak)) { Set-Content $sddlBak $orig -Encoding ascii }   
 $sid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
 $ace = "(A;;RPWPLCLORC;;;$sid)"
 if ($orig -notlike "*$ace*") {
-    sc.exe sdset sshd ($orig -replace '^D:', "D:$ace") | Out-Null
+    $new = $orig -replace '^D:([A-Z]*)\(', ('D:${1}' + $ace + '(')
+    if ($new -eq $orig) { throw "SDDL 形态不认识(DACL 为空或无 ACE),不敢改: $orig" }
+    sc.exe sdset sshd $new | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc sdset 失败: $LASTEXITCODE" }
 }
+# 停之前先短暂启动,确认实际监听配置(只听 127.0.0.1);停掉之后查不到监听
+Start-Service sshd -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+$listen = (Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue | ForEach-Object LocalAddress) -join ','
 # 交给 Mullion 联动隧道启停:装配结束时停掉,第一次联动启动才算 Mullion 启动的
 Stop-Service sshd -ErrorAction SilentlyContinue
 Write-Host '[4] sshd 已授权给当前用户启停,当前已停止;由 Mullion 的联动隧道启停'
@@ -65,7 +78,7 @@ Write-Host '[4] sshd 已授权给当前用户启停,当前已停止;由 Mullion 
 Write-Host ''
 Write-Host '==== 节点侧要用的三样 ===='
 Write-Host "User: $env:USERNAME"
-Write-Host ("监听: " + ((Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue | ForEach-Object LocalAddress) -join ','))
+Write-Host ("监听(停服务前的配置,应只有 127.0.0.1): " + $listen)
 Write-Host "主机公钥(写进节点 known_hosts,前缀 mullion-win):"
 $hk = ((Get-Content (Join-Path $env:ProgramData 'ssh\ssh_host_ed25519_key.pub') -Raw).Trim() -split '\s+')[0..1] -join ' '
 Write-Host "mullion-win $hk"
