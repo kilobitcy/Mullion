@@ -215,7 +215,8 @@ pub fn fault_text(code: u32) -> String {
 #[cfg(windows)]
 mod scm {
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_DOES_NOT_EXIST,
     };
     use windows_sys::Win32::System::Services::*;
 
@@ -273,6 +274,16 @@ mod scm {
         match open(SERVICE_QUERY_STATUS) {
             Ok(_) => Ok(true),
             Err(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 当前用户能否以 START|STOP 打开 sshd(F402 spec §2 第 3 步)。
+    /// 拒绝访问 → `Ok(false)`;其余错误(含服务不存在)原样上抛。
+    pub fn can_control() -> Result<bool, u32> {
+        match open(SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS) {
+            Ok(_) => Ok(true),
+            Err(ERROR_ACCESS_DENIED) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -338,6 +349,18 @@ pub fn exists() -> Result<bool, String> {
     }
 }
 
+/// 当前用户能否启停 sshd(F402 开启流程探测用)。无权 → `Ok(false)`。
+pub fn can_control() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        scm::can_control().map_err(|c| format!("查询 sshd 启停权限失败(Windows 错误 {c})"))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅 Windows 支持".into())
+    }
+}
+
 pub fn state() -> SshdState {
     #[cfg(windows)]
     {
@@ -352,6 +375,12 @@ pub fn state() -> SshdState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn can_control_is_windows_only_elsewhere() {
+        assert_eq!(can_control().unwrap_err(), "仅 Windows 支持");
+    }
 
     #[test]
     fn a_token_releases_exactly_once() {

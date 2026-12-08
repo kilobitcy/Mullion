@@ -26,10 +26,17 @@ pub struct WinFacts {
     pub cfg_marker: bool,
     /// 本机 `%LOCALAPPDATA%\mullion-win\authorized-<tag>` 存在(上次提权登记成功时写下)。
     pub authorized_marker: bool,
+    /// 当前用户能以 START|STOP 打开 sshd 服务(spec §2 第 3 步;`win-setup.ps1` 的 SDDL 授予)。
+    /// 服务不存在时无意义(恒 false)。
+    pub can_start_stop: bool,
 }
 
 pub fn plan_windows(f: WinFacts) -> Result<EnsureMode, String> {
     if !f.sshd_exists {
+        return Ok(EnsureMode::Full);
+    }
+    // 有标记但无启停权(错误 5):授权被重置了,得全量装配重授 —— 否则联动启停 sshd 必败。
+    if f.cfg_marker && !f.can_start_stop {
         return Ok(EnsureMode::Full);
     }
     if f.cfg_marker {
@@ -753,28 +760,47 @@ mod tests {
 
     #[test]
     fn plan_windows_table() {
-        let f = |e, r, m, a| WinFacts {
+        // (存在, 在跑, 配置标记, 授权标记, 有启停权)
+        let f = |e, r, m, a, c| WinFacts {
             sshd_exists: e,
             sshd_running: r,
             cfg_marker: m,
             authorized_marker: a,
+            can_start_stop: c,
         };
         assert_eq!(
-            plan_windows(f(false, false, false, false)),
+            plan_windows(f(false, false, false, false, false)),
             Ok(EnsureMode::Full)
         );
         assert_eq!(
-            plan_windows(f(true, true, true, true)),
+            plan_windows(f(true, true, true, true, true)),
             Ok(EnsureMode::Skip)
         );
         assert_eq!(
-            plan_windows(f(true, true, true, false)),
+            plan_windows(f(true, true, true, false, true)),
             Ok(EnsureMode::AuthorizeOnly)
         );
-        let e = plan_windows(f(true, true, false, false)).unwrap_err();
+        let e = plan_windows(f(true, true, false, false, true)).unwrap_err();
         assert!(e.contains("不是 Mullion"), "{e}");
         assert_eq!(
-            plan_windows(f(true, false, false, false)),
+            plan_windows(f(true, false, false, false, true)),
+            Ok(EnsureMode::Full)
+        );
+        // F-4(spec §2 第 3 步):有标记但无启停权(错误 5,如系统更新重置了服务 SDDL)
+        // → 全量装配重授权,不能 Skip/AuthorizeOnly(否则之后联动启停 sshd 必败)
+        assert_eq!(
+            plan_windows(f(true, true, true, true, false)),
+            Ok(EnsureMode::Full)
+        );
+        assert_eq!(
+            plan_windows(f(true, false, true, false, false)),
+            Ok(EnsureMode::Full)
+        );
+        // 无标记且在跑的外来 sshd:无启停权也照样拒绝,不去改它
+        let e = plan_windows(f(true, true, false, false, false)).unwrap_err();
+        assert!(e.contains("不是 Mullion"), "{e}");
+        assert_eq!(
+            plan_windows(f(true, false, false, false, false)),
             Ok(EnsureMode::Full)
         );
     }

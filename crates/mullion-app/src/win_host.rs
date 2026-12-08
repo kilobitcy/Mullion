@@ -224,11 +224,13 @@ mod imp {
             .and_then(|d| std::fs::read_to_string(d.join("ssh").join("sshd_config")).ok())
             .is_some_and(|t| sshd_config_has_marker(&t));
         let authorized = local_helper_dir()?.join(authorized_marker(tag)).exists();
+        let can_start_stop = sshd_exists && host_sshd::can_control()?;
         Ok(crate::win_open::plan_windows(crate::win_open::WinFacts {
             sshd_exists,
             sshd_running,
             cfg_marker,
             authorized_marker: authorized,
+            can_start_stop,
         }))
     }
 
