@@ -96,6 +96,127 @@ pub fn give_consent(dir: &Path) -> std::io::Result<()> {
     std::fs::write(dir.join(CONSENT_FILE), b"")
 }
 
+/// `start()` 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    /// 这次是我们启动的 —— 调用方要 `claim()`。
+    ByUs,
+    /// 原本就在跑。没有认领标记时,它是用户自己的 sshd,永远不停。
+    AlreadyRunning,
+}
+
+/// 启动失败的原因,文案直接给用户看。
+pub fn fault_text(code: u32) -> String {
+    match code {
+        1060 => "本机没有 sshd 服务:请先以管理员运行 scripts/win-exec/win-setup.ps1".into(),
+        5 => "无权启停 sshd:请以管理员重跑 win-setup.ps1(系统更新可能重置了服务权限)".into(),
+        c => format!("启动 sshd 失败(Windows 错误 {c})"),
+    }
+}
+
+#[cfg(windows)]
+mod scm {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_ALREADY_RUNNING};
+    use windows_sys::Win32::System::Services::*;
+
+    const NAME: &[u16] = &[b's' as u16, b's' as u16, b'h' as u16, b'd' as u16, 0];
+
+    /// 关句柄的守卫,避免每条错误路径都要手写 CloseServiceHandle。
+    struct H(SC_HANDLE);
+    impl Drop for H {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseServiceHandle(self.0) };
+            }
+        }
+    }
+
+    fn open(access: u32) -> Result<(H, H), u32> {
+        unsafe {
+            let m = H(OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_CONNECT,
+            ));
+            if m.0.is_null() {
+                return Err(GetLastError());
+            }
+            let s = H(OpenServiceW(m.0, NAME.as_ptr(), access));
+            if s.0.is_null() {
+                return Err(GetLastError());
+            }
+            Ok((m, s))
+        }
+    }
+
+    pub fn is_running() -> bool {
+        let Ok((_m, s)) = open(SERVICE_QUERY_STATUS) else {
+            return false;
+        };
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        unsafe { QueryServiceStatus(s.0, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING }
+    }
+
+    pub fn start() -> Result<super::Started, u32> {
+        let (_m, s) = open(SERVICE_START | SERVICE_QUERY_STATUS)?;
+        unsafe {
+            if StartServiceW(s.0, 0, std::ptr::null()) != 0 {
+                return Ok(super::Started::ByUs);
+            }
+            match GetLastError() {
+                ERROR_SERVICE_ALREADY_RUNNING => Ok(super::Started::AlreadyRunning),
+                e => Err(e),
+            }
+        }
+    }
+
+    pub fn stop() -> Result<(), u32> {
+        let (_m, s) = open(SERVICE_STOP)?;
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        unsafe {
+            if ControlService(s.0, SERVICE_CONTROL_STOP, &mut st) != 0 {
+                Ok(())
+            } else {
+                Err(GetLastError())
+            }
+        }
+    }
+}
+
+/// 同步发起启动,不等就绪(复核 F5):sshd 没起好时,回连失败会经 F393 报在隧道行上。
+pub fn start() -> Result<Started, String> {
+    #[cfg(windows)]
+    {
+        scm::start().map_err(fault_text)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("联动 sshd 仅 Windows 支持".into())
+    }
+}
+
+pub fn stop() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        scm::stop().map_err(|c| format!("停止 sshd 失败(Windows 错误 {c})"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+pub fn is_running() -> bool {
+    #[cfg(windows)]
+    {
+        scm::is_running()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +305,12 @@ mod tests {
                 "{name} 进了迁移包"
             );
         }
+    }
+
+    #[test]
+    fn faults_tell_the_user_what_to_run() {
+        assert!(fault_text(1060).contains("win-setup.ps1"));
+        assert!(fault_text(5).contains("win-setup.ps1"));
+        assert!(fault_text(1234).contains("1234"));
     }
 }
