@@ -75,7 +75,7 @@ pub fn classify_selfcheck(exit_code: i32, stdout: &str, stderr: &str) -> SelfChe
     if exit_code == 0 && stdout.trim() == "ok" {
         return SelfCheck::Ok;
     }
-    if stderr.contains("Permission denied") {
+    if stderr.contains("Permission denied (publickey") {
         return SelfCheck::KeyNotAuthorized;
     }
     if stderr.contains("Host key verification failed")
@@ -554,6 +554,26 @@ mod tests {
             SelfCheck::Other("something unexpected".into())
         );
     }
+
+    /// 只有 ssh 认证失败的 `Permission denied (publickey…)` 才算公钥未登记;
+    /// bash 自己的无执行位 / noexec 报错不得触发再授权(那会白弹 UAC)。
+    #[test]
+    fn a_plain_permission_denied_from_bash_is_not_a_key_problem() {
+        let bash = "bash: line 1: /home/u/.local/bin/win: Permission denied";
+        assert_eq!(
+            classify_selfcheck(126, "", bash),
+            SelfCheck::Other(bash.into())
+        );
+        assert_eq!(
+            classify_selfcheck(
+                255,
+                "",
+                "u@127.0.0.1: Permission denied (publickey,keyboard-interactive)."
+            ),
+            SelfCheck::KeyNotAuthorized
+        );
+    }
+
     fn panes(ids: &[u64]) -> Vec<PaneId> {
         ids.to_vec()
     }
