@@ -62,6 +62,8 @@
    - 服务存在、但 sshd **正在运行且不是 Mullion 认领的**、且 `sshd_config` 无 Mullion 标记 → **拒绝**,提示「本机已有在用的 OpenSSH 服务,
      一键装配会改它的配置;请按运行手册手动处理」(复核:全量脚本会改监听/禁口令/关防火墙规则,一次 UAC 不足以告知)。
    - 无启停权(错误 5)或配置无标记 → 第 4 步全量装配。
+   - 主机公钥文件在但读不了(Win32-OpenSSH 生成时 ACL 只有 SYSTEM/Administrators,0.1.153 实报错误 5)→ 不算失败:
+     本可免提权的也走第 4 步 `-AuthorizeOnly`,脚本两条路径都给当前用户加该文件的只读;冲突检查顺延到装配之后。
 4. **提权(按需)**:`ShellExecuteExW("runas")` 拉起 `powershell -EncodedCommand <base64>`——**脚本不落盘**
    (复核:临时目录落盘到点「是」之间可被同用户进程替换;脚本 5.8 KB,UTF-16 + base64 约 16 KB,低于 32K 命令行上限)。
    参数随编码脚本一起传:`-PubKey`(已校验)、`-NodeTag`(节点键的短哈希)、`-GrantSid`(**Mullion 进程的用户 SID**,

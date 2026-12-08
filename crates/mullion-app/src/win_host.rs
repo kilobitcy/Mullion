@@ -132,7 +132,30 @@ pub fn replan_under_lock(
     })
 }
 
-/// 本机事实 + 主机公钥(若文件已存在)+ 当前用户名。
+/// 未提权读本机主机公钥文件的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostPub {
+    Missing,
+    /// 文件在但没有读权限:Win32-OpenSSH 的 `ssh-keygen -A` 以 mkstemp(0600)建它,ACL 只有
+    /// SYSTEM/Administrators。不是故障 —— 提权一次由 `win-setup.ps1` 给当前用户加只读。
+    Denied,
+    /// 规整串(`ssh-ed25519 <base64>`)。
+    Key(String),
+}
+
+pub fn classify_host_pub(read: std::io::Result<String>) -> Result<HostPub, String> {
+    use std::io::ErrorKind;
+    match read {
+        Ok(t) => crate::win_link::parse_host_pub(&t)
+            .map(HostPub::Key)
+            .map_err(|e| format!("本机主机公钥内容无效:{e:?}")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(HostPub::Missing),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(HostPub::Denied),
+        Err(e) => Err(format!("读取本机主机公钥失败:{e}")),
+    }
+}
+
+/// 本机事实 + 主机公钥(文件在且读得到时)+ 当前用户名。
 pub fn probe(tag: &str) -> Result<Probe, String> {
     imp::probe(tag)
 }
@@ -203,15 +226,8 @@ mod imp {
             .join("ssh_host_ed25519_key.pub"))
     }
 
-    /// 读主机公钥:文件不存在 → `Ok(None)`;存在但内容坏 → Err。
-    fn read_host_pub() -> Result<Option<String>, String> {
-        match std::fs::read_to_string(host_pub_path()?) {
-            Ok(t) => win_link::parse_host_pub(&t)
-                .map(Some)
-                .map_err(|e| format!("本机主机公钥内容无效:{e:?}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("读取本机主机公钥失败:{e}")),
-        }
+    fn read_host_pub() -> Result<HostPub, String> {
+        classify_host_pub(std::fs::read_to_string(host_pub_path()?))
     }
 
     /// 提权装配与现编辅助件的进程内互斥锁。只在 spawn_blocking 线程里拿,不碰事件循环。
@@ -238,6 +254,7 @@ mod imp {
             cfg_marker,
             authorized_marker: authorized,
             can_start_stop,
+            host_pub_unreadable: read_host_pub()? == HostPub::Denied,
         }))
     }
 
@@ -247,9 +264,14 @@ mod imp {
             std::env::var("USERNAME").map_err(|_| "读不到当前 Windows 用户名".to_string())?;
         win_link::validate_win_user(&user)
             .map_err(|_| "当前 Windows 用户名含不支持的字符".to_string())?;
+        // Denied 与 Missing 同样当「还没有」:plan_now 已据此安排提权,装配后 ensure 再读
+        let host_pub = match read_host_pub()? {
+            HostPub::Key(k) => Some(k),
+            HostPub::Missing | HostPub::Denied => None,
+        };
         Ok(Probe {
             mode,
-            host_pub: read_host_pub()?,
+            host_pub,
             win_user: user,
         })
     }
@@ -345,8 +367,16 @@ mod imp {
         }
         // 服务刚起时公钥可能还没生成:最多等 5 次 × 500ms。
         for i in 0..5 {
-            if let Some(k) = read_host_pub()? {
-                return Ok(k);
+            match read_host_pub()? {
+                HostPub::Key(k) => return Ok(k),
+                // 装配脚本授权失败会自己报错退出,走到这里只可能是没提权的 Skip 途中文件被重建
+                HostPub::Denied => {
+                    return Err(
+                        "本机 sshd 主机公钥没有读取权限,请再点一次「开启 Windows 连接」重新授权"
+                            .into(),
+                    )
+                }
+                HostPub::Missing => {}
             }
             if i < 4 {
                 std::thread::sleep(Duration::from_millis(500));
@@ -561,6 +591,32 @@ mod tests {
             "Port 22\n# mullion-win BEGIN\nPort 2222\n"
         ));
         assert!(!sshd_config_has_marker("Port 22\n"));
+    }
+
+    #[test]
+    fn an_unreadable_host_pub_is_a_fact_not_a_failure() {
+        use std::io::{Error, ErrorKind};
+        const K: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINwl3vTwwSXKnMYfTFdoP9rOWW/Xer9L0mbu51wKnu4D";
+        assert_eq!(
+            classify_host_pub(Ok(format!("{K} SYSTEM@HOST\r\n"))),
+            Ok(HostPub::Key(K.into()))
+        );
+        assert_eq!(
+            classify_host_pub(Err(Error::from(ErrorKind::NotFound))),
+            Ok(HostPub::Missing)
+        );
+        // 0.1.153 实报:这里曾直接报「读取本机主机公钥失败:拒绝访问。 (os error 5)」中止
+        assert_eq!(
+            classify_host_pub(Err(Error::from(ErrorKind::PermissionDenied))),
+            Ok(HostPub::Denied)
+        );
+        assert!(classify_host_pub(Ok("ssh-rsa AAAA".into()))
+            .unwrap_err()
+            .contains("内容无效"));
+        assert!(classify_host_pub(Err(Error::from(ErrorKind::InvalidData)))
+            .unwrap_err()
+            .contains("读取本机主机公钥失败"));
     }
 
     #[cfg(not(windows))]

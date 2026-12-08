@@ -241,6 +241,41 @@ fn authorize_only_path_never_touches_service_config_or_sddl() {
     assert!(register.contains("icacls $adminKeys"), "{register}");
 }
 
+/// 主机公钥文件由 sshd(SYSTEM)生成,ACL 只有 SYSTEM/Administrators,普通权限的 Mullion 读它
+/// 得错误 5(0.1.153 实报)。两条提权路径都得给当前用户加只读,否则一键开启永远卡在读公钥。
+#[test]
+fn both_setup_paths_let_the_unelevated_user_read_the_host_pub() {
+    let code = strip_comments(SETUP);
+    let grant = block_after(&code, "function Grant-HostPubRead");
+    assert!(grant.contains(r"'ssh\ssh_host_ed25519_key.pub'"), "{grant}");
+    // 只读、只给当前身份(上面已确认它就是 GrantSid);失败要 throw,不能静默留给 Mullion 再撞错误 5
+    assert!(grant.contains("/grant \"*${meSid}:R\""), "{grant}");
+    assert!(grant.contains("$LASTEXITCODE -ne 0) { throw"), "{grant}");
+    assert_eq!(
+        code.matches("/grant \"*").count(),
+        1,
+        "只许这一处按 SID 授权"
+    );
+    let only = block_after(&code, "if ($AuthorizeOnly)");
+    let full = next_block(rest_after(&code, only), "else");
+    assert!(only.contains("Grant-HostPubRead"), "{only}");
+    // 全量路径:必须排在最后一次启停之后(那时主机密钥才保证已生成)
+    let last_stop = full
+        .rfind("Stop-Service sshd")
+        .expect("全量路径没有 Stop-Service");
+    let at = full
+        .find("Grant-HostPubRead")
+        .expect("全量路径没调 Grant-HostPubRead");
+    assert!(at > last_stop, "授权排在了主机密钥生成之前");
+}
+
+#[test]
+fn teardown_takes_the_host_pub_read_grant_back() {
+    let code = strip_comments(TEARDOWN);
+    assert!(code.contains(r"'ssh\ssh_host_ed25519_key.pub'"));
+    assert!(code.contains("icacls $hostPub /remove"));
+}
+
 #[test]
 fn key_registration_replaces_only_lines_with_the_same_marker() {
     let code = strip_comments(SETUP);

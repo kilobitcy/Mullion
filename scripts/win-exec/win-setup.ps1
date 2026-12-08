@@ -5,7 +5,7 @@
 # 做的事:装 OpenSSH Server → 只听 127.0.0.1、禁口令 → 登记节点公钥 → 服务设为手动 → 授权当前用户启停 sshd(SDDL)并停掉,由 Mullion 联动隧道(F401)启停
 # -NodeTag:公钥标记为 mullion-win:<NodeTag>,同标记替换、不动其他节点的行;缺省(手工旧用法)用旧标记 mullion-win
 # -GrantSid:SDDL 授给这个 SID(Mullion 进程的用户),当前提权身份必须就是它;缺省走「交互登录用户」启发式
-# -AuthorizeOnly:只登记公钥(要求 sshd 服务已装),不碰服务、配置、防火墙、SDDL
+# -AuthorizeOnly:只登记公钥并给当前用户加主机公钥文件的只读(要求 sshd 服务已装),不碰服务、配置、防火墙、SDDL
 # 失败时显示原因、等回车后以退出码 1 结束;成功以退出码 0 结束
 # 撤销:同目录 win-teardown.ps1。运行手册:docs/windows-exec-via-tunnel.md
 param([string]$PubKey, [string]$NodeTag = '', [string]$GrantSid = '', [switch]$AuthorizeOnly)
@@ -23,6 +23,16 @@ function Register-NodeKey {
         Set-Content -Path $f -Value ($keep + $line) -Encoding ascii
     }
     icacls $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+}
+
+# 主机公钥文件由 sshd(SYSTEM)生成,ACL 只有 SYSTEM/Administrators;普通权限的 Mullion 要读它钉进节点 known_hosts,
+# 给当前用户加只读(公钥本就发给每个连得上的人)。读调用方的 $meSid
+function Grant-HostPubRead {
+    $hostPub = Join-Path $env:ProgramData 'ssh\ssh_host_ed25519_key.pub'
+    if (Test-Path $hostPub) {
+        icacls $hostPub /grant "*${meSid}:R" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "给主机公钥加读权限失败: $LASTEXITCODE" }
+    }
 }
 
 try {
@@ -54,6 +64,7 @@ try {
     if ($AuthorizeOnly) {
         if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw '本机没有 sshd 服务:-AuthorizeOnly 只登记公钥,请先全量装配' }
         Register-NodeKey
+        Grant-HostPubRead
         Write-Host "公钥已登记(标记 $Marker);服务、配置、防火墙、SDDL 均未改动"
     } else {
         # 1. 安装
@@ -105,6 +116,7 @@ try {
         $listen = (Get-NetTCPConnection -State Listen -LocalPort 22 -ErrorAction SilentlyContinue | ForEach-Object LocalAddress) -join ','
         # 交给 Mullion 联动隧道启停:装配结束时停掉,第一次联动启动才算 Mullion 启动的
         Stop-Service sshd -ErrorAction SilentlyContinue
+        Grant-HostPubRead
         Write-Host '[4] sshd 已授权给当前用户启停,当前已停止;由 Mullion 的联动隧道启停'
 
         # 手工路径用;一键路径由 Mullion 自己读主机公钥文件,不依赖这段输出

@@ -29,6 +29,9 @@ pub struct WinFacts {
     /// 当前用户能以 START|STOP 打开 sshd 服务(spec §2 第 3 步;`win-setup.ps1` 的 SDDL 授予)。
     /// 服务不存在时无意义(恒 false)。
     pub can_start_stop: bool,
+    /// 主机公钥文件在、但当前(未提权)身份读不了。Win32-OpenSSH 生成它时 ACL 只给
+    /// SYSTEM/Administrators,得提权让 `win-setup.ps1` 给当前用户加只读。
+    pub host_pub_unreadable: bool,
 }
 
 pub fn plan_windows(f: WinFacts) -> Result<EnsureMode, String> {
@@ -40,7 +43,7 @@ pub fn plan_windows(f: WinFacts) -> Result<EnsureMode, String> {
         return Ok(EnsureMode::Full);
     }
     if f.cfg_marker {
-        return Ok(if f.authorized_marker {
+        return Ok(if f.authorized_marker && !f.host_pub_unreadable {
             EnsureMode::Skip
         } else {
             EnsureMode::AuthorizeOnly
@@ -880,11 +883,34 @@ mod tests {
             cfg_marker: m,
             authorized_marker: a,
             can_start_stop: c,
+            host_pub_unreadable: false,
         };
         assert_eq!(
             plan_windows(f(false, false, false, false, false)),
             Ok(EnsureMode::Full)
         );
+        // 主机公钥文件在但普通权限读不了(sshd 生成时 ACL 只有 SYSTEM/Administrators):
+        // 其余条件都够 Skip 也得提权一次,让脚本加读权限
+        assert_eq!(
+            plan_windows(WinFacts {
+                host_pub_unreadable: true,
+                ..f(true, true, true, true, true)
+            }),
+            Ok(EnsureMode::AuthorizeOnly)
+        );
+        // 不把别的结论往下拉,也不放过外来 sshd
+        assert_eq!(
+            plan_windows(WinFacts {
+                host_pub_unreadable: true,
+                ..f(true, true, true, true, false)
+            }),
+            Ok(EnsureMode::Full)
+        );
+        assert!(plan_windows(WinFacts {
+            host_pub_unreadable: true,
+            ..f(true, true, false, false, true)
+        })
+        .is_err());
         assert_eq!(
             plan_windows(f(true, true, true, true, true)),
             Ok(EnsureMode::Skip)

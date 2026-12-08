@@ -26,6 +26,9 @@ foreach ($f in @((Join-Path $env:ProgramData 'ssh\administrators_authorized_keys
         if ($keep) { Set-Content $f $keep -Encoding ascii } else { Remove-Item $f }
     }
 }
+# 收回 win-setup 给当前用户加的主机公钥只读
+$hostPub = Join-Path $env:ProgramData 'ssh\ssh_host_ed25519_key.pub'
+if (Test-Path $hostPub) { icacls $hostPub /remove ('*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) | Out-Null }
 Get-ScheduledTask -TaskName 'MullionWin-*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:LOCALAPPDATA 'mullion-win')
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:TEMP 'mullion-win-*')

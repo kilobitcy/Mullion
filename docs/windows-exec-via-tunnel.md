@@ -37,7 +37,7 @@ win/ssh ─► 127.0.0.1:2222 ══Mullion -R══► 127.0.0.1:22 sshd(Sessio
 
 在 Mullion 里对 pane 右键「开启 Windows 连接」即可,下面「装配」一节的手工步骤降为备选。涉及脚本的变化(C1 已落地、C2/C3 接线后生效):
 
-- `win-setup.ps1` 新增 `-NodeTag`(公钥标记 `mullion-win:<NodeTag>`,每节点一行互不覆盖)、`-GrantSid`(SDDL 授给 Mullion 运行账户,提权身份不符则拒绝)、`-AuthorizeOnly`(只登记公钥,要求 sshd 已装)。一键路径由 Mullion 经 `-EncodedCommand` 提权运行,脚本不落盘;手工 `-File -PubKey ...` 旧用法仍可用。
+- `win-setup.ps1` 新增 `-NodeTag`(公钥标记 `mullion-win:<NodeTag>`,每节点一行互不覆盖)、`-GrantSid`(SDDL 授给 Mullion 运行账户,提权身份不符则拒绝)、`-AuthorizeOnly`(只登记公钥,要求 sshd 已装)。两条路径都会用 `icacls` 给当前用户加 `ssh_host_ed25519_key.pub` 的只读:这个文件由 sshd(SYSTEM)生成,ACL 只有 SYSTEM/Administrators,普通权限的 Mullion 读它会得「拒绝访问 (os error 5)」(0.1.153 实报);Mullion 探测到读不了就先提权一次。一键路径由 Mullion 经 `-EncodedCommand` 提权运行,脚本不落盘;手工 `-File -PubKey ...` 旧用法仍可用。
 - `win-teardown.ps1` 删除所有 `mullion-win` / `mullion-win:<tag>` 标记的公钥。
 - 节点侧 `win` 默认读 `~/.ssh/mullion-win.config`(`WIN_SSH_CONFIG` 可覆盖),新增 `win get <远端> [本地]` / `win put <本地> [远端]`,取代裸 `scp win:`。
 - C2(开启流程编排)已落地:`win_open` 状态机 + `win_host`(提权 `ShellExecuteExW runas`、现编辅助件)+ `win_run`(节点 exec)+ App 接线;UI 入口见上(C3)。无会话记录的连接(CLI 直连/快速连接)暂不支持;Windows 用户名限 ASCII;提权已发出后取消只是停止等待,装配可能仍在后台完成。
@@ -133,6 +133,6 @@ win run 'Write-Output ok'
 ## 撤销
 
 Windows 管理员 PowerShell:`.\win-teardown.ps1`(加 `-Uninstall` 连 OpenSSH Server 一起卸)。
-它先还原 sshd 服务权限(SDDL),再停掉并禁用 sshd、还原 `sshd_config`、删掉带 `mullion-win` 标记的公钥、删辅助件与残留计划任务。
+它先还原 sshd 服务权限(SDDL),再停掉并禁用 sshd、还原 `sshd_config`、删掉带 `mullion-win` 标记的公钥、收回主机公钥文件的只读授权、删辅助件与残留计划任务。
 节点侧删 `~/.ssh/config` 的 `Host win` 段、`~/.ssh/known_hosts_mullion_win`、`~/.ssh/mullion-win_ed25519*`。
 Mullion 里删掉那条隧道。
