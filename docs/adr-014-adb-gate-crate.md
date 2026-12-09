@@ -1,6 +1,6 @@
 # ADR-014: adb 过滤器独立成 crate,远程转发增加「交给调用方」的交付方式
 
-- 状态: 提议(待用户审)
+- 状态: 已接受(2026-12-09 用户确认)
 - 日期: 2026-12-07
 - 关联: spec F388~F392、设计文档
   `docs/superpowers/specs/2026-12-07-f388-f392-phone-adb-channel-design.md`、
