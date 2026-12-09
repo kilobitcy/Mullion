@@ -10,16 +10,18 @@
 
 ## 位置与让位
 
-标题条从左到右:标题文字 … **连接图标组** | 节点状态段(F298)| 端口格(F339)| 三按钮凹槽(F306)。
-实现上是 `right_to_left` 布局里排在状态段之后加入。
+标题条从左到右:标题文字 … 节点状态段(F298)| 端口格(F339)| **连接图标组** | 三按钮凹槽(F306)。
+(2026-12-09 复核后改定:原案「状态段左侧」会随状态段异步到达/让位而横跳,而图标一点就关。)
 
-- 图标组不让位:窄 pane 上状态段、端口格先让位(`node_stats::stats_fit` 现有规则),图标与右侧三按钮
-  一样始终在。`stats_fit` 的可用宽度取图标组占位之后的余量,无需改判据。
-- 标题文字照旧 `.truncate()`;图标组不得撑破标题条(painter 画在固定边长格里,同 F337/F402 的做法)。
+- `right_to_left` 布局里,三按钮凹槽画完后、端口格与状态段之前加入图标组。位置固定;端口格与状态段的
+  `stats_fit(ui.available_width(), ..)` 此时已自动扣掉图标组宽度,判据不用改。
+- 图标组自成一个凹槽(同 F306 的画法:先占 `Shape::Noop` 形状位、画完回填 `sunken_bg`),与三按钮凹槽
+  之间留 `item_spacing` 的空隙,防止与「切项目」按钮连成一片误点。
+- 图标组不让位,与三按钮一样始终在;不得撑破标题条(固定边长格 + painter,同 F337 的做法)。
 
 ## Windows 图标(本切片)
 
-一个图标四种形态,状态与点击结果全部由现有 `win_link::menu_state` 的返回值推导,**不新增状态**:
+一个图标四种形态,由现有 `win_link::menu_state` 的返回值推导,**不新增状态**:
 
 | `WinMenu` | 外观 | 点击 | 悬停文字 |
 |---|---|---|---|
@@ -27,36 +29,54 @@
 | `Cancel`(开启中) | 转圈,`accent` | `WinMenuPick::Cancel` | 正在开启 Windows 连接,点击取消 |
 | `Close`(已开启) | `Glyph::WinLink`,`accent` | `WinMenuPick::Close`,不二次确认 | Windows 连接已开启,点击关闭 |
 | `StartDisabled(why)` | `Glyph::WinLink`,`fg_dim`,不响应点击 | 无 | `why` 原文 |
-| `Hidden` | 不画、不占位 | — | — |
+| `Hidden` | 不画、不占位(连凹槽一起) | — | — |
 
-- `Hidden` 的条件不变:非 Windows 版;抽屉 pane 也不画(与右键菜单一致,抽屉没有会话归属的入口)。
-- 关闭不二次确认:重开是一次点击且不再弹 UAC,误点代价小。
-- 动作走现有 `TitleAction.win_menu`,App 侧接线(`begin_win_open` 等)零改动。
+- `Hidden` 的条件不变:非 Windows 版;抽屉 pane 也不画(与右键菜单一致)。
+- 动作走现有 `TitleAction.win_menu`,App 侧处理分支(`begin_win_open` / `cancel_win_open` / `win_link_stop`)不动。
 
-**跟着改的两处**
+**状态按节点显示(语义变更,用户 2026-12-09 确认)**
 
-- 标题最左的 `WinMark` 标记(F402-C3)删除,状态改由新图标表达;`TitleView.win_mark` 字段随之删除
-  (本次改动使其无用)。标签栏等其他地方若仍用 `WinMark` 则保留该类型。
-- 标题条右键菜单保留,与图标走同一条动作。
+旧标记(`win_mark_of`)只在「开启那一刻已连着的成员 pane」上亮。新图标按**节点**显示:`menu_state` 取的
+`win_phase` 本就是节点级,该节点的所有 pane(含后开的、重连回来的)都显示同一状态,任何一块上点击都
+关闭该节点的连接 —— 与实际能力一致(连接是节点级的,任何 pane 里的 `win` 都能用)。
+
+- 连接寿命不变:仍只跟开启时在场的成员 pane(`WinLinks` 只减不增),成员都离开后连接关闭,其余 pane 的
+  图标随之变灰。这是状态如实变化,不另做提示。
+- 随之删除:`TitleView.win_mark`、`app.rs` 的 `win_mark_of` 与每帧的 `win_members` 取数、
+  `win_link::WinMark`(非测试代码已无别的使用方)、成员口径的那条测试(`win_mark_of` 的)。
+  `WinLinks::members()` 若再无调用方一并删,否则保留。
+
+**关闭不二次确认的代价(如实记录)**:关闭会停掉隐藏隧道,节点上正在跑的 `win run` 会被打断;重开通常
+不弹 UAC(本机已装配且该节点已登记时),但要重新走隧道/节点装配/自检,几秒到几十秒。位置固定 + 独立凹槽
++ 下面的双击保护是对误点的全部防护。
 
 **实现约束**
 
-- 图标是 `allocate_exact_size(.., Sense::click())` 的固定格,矩形登记进 `click_rects`:在图标上按下
-  不得变成 F324 的换位拖动。`StartDisabled` 用 `Sense::hover()`。
-- 只有「开启中」`request_repaint_after(100ms)`;其余形态零帧(T3)。
-- 悬停文字是纯中文与 ASCII,不含链外字形(T9);图标走 `ui::icon` 自绘。
-- 悬停时给一层与 `small_action_button` 同款的底色反馈,让它看得出可点。
+- 图标是固定 id(`win_icon_id(pane)`,同 `close_id` 的做法,测试靠它取矩形)的
+  `allocate_exact_size` 格:可点形态 `Sense::click()`,`StartDisabled` 用 `Sense::hover()`。
+  **两种都登记进 `click_rects`**:在图标上按下拖动一律不触发 F324 换位。
+- 双击保护:`Start` 后图标原地变 `Cancel`、`Close` 后原地变 `Start`,双击的第二下会把第一下抵消。
+  只在 `clicked() && !double_clicked() && !triple_clicked()` 时产出动作。
+- 只有「开启中」`request_repaint_after(100ms)`,且写在该形态的分支里;其余形态零帧(T3)。
+- 悬停文字纯中文与 ASCII(T9);图标走 `ui::icon` 自绘;悬停时给与 `small_action_button` 同款的底色反馈。
+- 右键菜单保留,但只在标题条空白处出(图标格盖在拖动感知之上,图标上右键不出菜单)。
 
 **测试(`pane_title::tests`)**
 
-- 四种形态各点一下:`Start`/`Cancel`/`Close` 产出对应 `WinMenuPick`;`StartDisabled` 与 `Hidden` 不产出动作。
-- 图标在场时 Area 矩形仍恰等于 `title_px`(沿用现有越界守护的写法,三档 DPI)。
-- 在图标上按下并拖动,不产出换位动作。
-- 窄标题条:状态段让位后图标仍在。
-- 原「左侧标记」相关测试改为断言新图标。
+- `Start`/`Cancel`/`Close` 各点一下,产出对应 `WinMenuPick`。
+- `StartDisabled`:悬停文字等于 `why`;点击不产出动作。
+- `Hidden`:不占位 —— 三按钮与状态段的矩形与「无此功能」时逐一相同。
+- 双击只产出一次动作(第二下不算)。
+- 在图标上(可点与禁用两种)按下并拖到另一块 pane,不产出换位动作。
+- 图标在场时 Area 矩形仍恰等于 `title_px`(三档 DPI);窄标题条上状态段让位而图标仍在。
+- 位置固定:有无状态段、状态段宽窄,图标矩形不变。
+- 零帧:`Start`/`Close`/`StartDisabled` 不请求重绘;`Cancel` 的重绘间隔不短于 100ms
+  (重写现有以 `WinMark` 驱动的那条,保留「挪到 match 外会红」的自证)。
 
-**未验证,需人工确认**:图标观感与位置、三种颜色是否分得清、悬停底色、转圈;点击开启/取消/关闭的
-实机行为(流程本身 v0.1.154 已实机通过,这里只换入口)。
+**同步的文档**:F402 设计文里「标题条标记」「入口:pane 右键」两处注明已被 F403 取代。
+
+**未验证,需人工确认**:图标观感与位置、`fg_dim`/`fg_muted`/`accent` 三档是否分得清、凹槽与按钮组的
+间隔是否够防误点、悬停底色、转圈;每块 pane 常驻一个图标是否显得吵。
 
 ## 手机图标(随 F389~F391 落地,本切片不画)
 
@@ -66,12 +86,12 @@
 - 形态比 Windows 多一档警告:未连接(`fg_muted`)/ 连接中(转圈)/ 已连接(`accent`,悬停显示型号)/
   警告(`warn`:未检测到设备、设备未授权、本机 adb 未运行,悬停说明原因,点击 = 断开)/ 不可用(`fg_dim`)。
   状态来源是原设计 F391 的隧道行手机状态,不另起一份轮询。
-- 与 Windows 图标并排,手机在右;需要新增一个自绘 `Glyph`。
+- 与 Windows 图标同在连接图标凹槽里,手机在右;需要新增一个自绘 `Glyph`。
 - 切片 1 不放手机图标:不放点了没用的入口。
 
 ## 用户已确认(2026-12-09)
 
-1. 上面的状态表、去掉左侧旧标记、保留右键菜单。
+1. 上面的状态表、去掉左侧旧标记、保留右键菜单;图标紧贴三按钮组左侧;状态按节点显示。
 2. ADR-014(新增 `mullion-adb` crate)通过。
 3. 找不到 `adb.exe` 时征得同意后执行 `winget install --id Google.PlatformTools -e`,Mullion 不自己下载解压。
 
