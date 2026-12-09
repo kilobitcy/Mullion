@@ -371,10 +371,11 @@ fn link_icon(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     } else {
-        // 与 `small_action_button` 的 `Mark::Icon` 同框同笔宽:画在整个按钮 rect 里
-        // (`shapes` 取短边),否则比右边三按钮小一号。
+        // 实心四格不能按线条图标的 INSET 收边画(只剩 6px 一点,实机看不清):
+        // 反推一个虚拟方框,让徽标外沿(±0.9)正好撑满 BUTTON_SIZE 高。
+        let side = BUTTON_SIZE / (1.8 * (0.5 - crate::ui::icon::INSET));
         ui.painter().extend(crate::ui::icon::shapes(
-            rect,
+            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side)),
             crate::ui::icon::Glyph::WinLink,
             egui::Stroke::new((BUTTON_SIZE * 0.10).max(1.0), color),
         ));
@@ -3770,6 +3771,50 @@ mod tests {
             egui::vec2(800.0, crate::shell::workspace::title_bar_px(1.0) as f32),
         );
         assert!(bar.contains_rect(link), "图标凹槽越出标题条:{link:?}");
+    }
+
+    /// F403:四格徽标要有按钮那么高 —— 实心方块按线条图标的 INSET 收边只剩 6px 一点,
+    /// 实机看不清(用户实报「太小了」)。
+    ///
+    /// 自证会变红:`link_icon` 里把徽标改回直接画进按钮 rect(`shapes(rect, ..)`)。
+    #[test]
+    fn the_windows_logo_is_as_tall_as_a_button() {
+        let v = win_view(crate::win_link::WinMenu::Start);
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut out = None;
+        for i in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(i as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, &crate::theme::MULLION_DARK, &v);
+                },
+            ));
+        }
+        let icon = ctx.read_response(win_icon_id(PaneId(1))).unwrap().rect;
+        fn walk(s: &egui::Shape, acc: &mut Vec<egui::Pos2>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, acc)),
+                egui::Shape::Path(p) if p.closed && p.fill != egui::Color32::TRANSPARENT => {
+                    acc.extend(p.points.iter().copied())
+                }
+                _ => {}
+            }
+        }
+        let mut pts = Vec::new();
+        out.unwrap()
+            .shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, &mut pts));
+        pts.retain(|p| icon.contains(*p));
+        let logo = egui::Rect::from_points(&pts);
+        assert!(
+            logo.height() >= BUTTON_SIZE - 1.0 && icon.contains_rect(logo),
+            "徽标 {logo:?} 太小或越出图标框 {icon:?}"
+        );
     }
 
     /// F403:图标位置固定 —— 状态段有没有、放不放得下,图标都在同一处;标题条再窄也在。
