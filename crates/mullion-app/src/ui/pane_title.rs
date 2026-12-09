@@ -371,10 +371,12 @@ fn link_icon(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     } else {
+        // 与 `small_action_button` 的 `Mark::Icon` 同框同笔宽:画在整个按钮 rect 里
+        // (`shapes` 取短边),否则比右边三按钮小一号。
         ui.painter().extend(crate::ui::icon::shapes(
-            glyph_rect,
+            rect,
             crate::ui::icon::Glyph::WinLink,
-            egui::Stroke::new(1.2, color),
+            egui::Stroke::new((BUTTON_SIZE * 0.10).max(1.0), color),
         ));
     }
     let once = resp.clicked() && !resp.double_clicked() && !resp.triple_clicked();
