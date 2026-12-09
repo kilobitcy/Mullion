@@ -16791,8 +16791,6 @@ impl ApplicationHandler<UserEvent> for App {
                             let tunnel_records: &[mullion_store::TunnelRecord] =
                                 self.store.as_ref().map_or(&[], |s| s.tunnels());
                             let tunnel_snap = self.tunnels.snapshot();
-                            // F402:成员表每帧只取一次(T3),不在逐 pane 里重算。
-                            let win_members = self.win_links.members();
                             let titles: Vec<crate::ui::pane_title::TitleView<'_>> =
                                 active_ws_of(&self.tabs)
                                     .map(|ws| {
@@ -16932,15 +16930,6 @@ impl ApplicationHandler<UserEvent> for App {
                                                         }),
                                                         win_node.is_some(),
                                                         win_phase,
-                                                    ),
-                                                    win_mark: win_mark_of(
-                                                        win_phase,
-                                                        win_node.as_deref(),
-                                                        crate::win_link::pane_key(
-                                                            ws.generation(),
-                                                            g.id.0,
-                                                        ),
-                                                        &win_members,
                                                     ),
                                                 }
                                             })
@@ -19749,28 +19738,6 @@ fn win_node_of(tabs: &Tabs<TabContent>, generation: u64, pane: PaneId) -> Option
     let t = tabs.by_generation(generation)?.content.as_terminal()?;
     let h = t.ws.pane(pane).and_then(|p| t.ws.hosts.get(p.host_ix))?;
     Some((host_node_key(h)?, h.label.clone()))
-}
-
-/// F402-C3:标题条标记。phase 为 Opening/Open **且** 这块 pane 是该节点链接的成员才画;
-/// 节点上有链接不等于每块 pane 都亮。
-fn win_mark_of(
-    phase: Option<crate::win_link::Phase>,
-    node: Option<&str>,
-    key: crate::win_link::PaneId,
-    members: &[(String, crate::win_link::PaneId)],
-) -> crate::win_link::WinMark {
-    use crate::win_link::{Phase, WinMark};
-    let Some(n) = node else {
-        return WinMark::None;
-    };
-    if !members.iter().any(|(m, k)| m == n && *k == key) {
-        return WinMark::None;
-    }
-    match phase {
-        Some(Phase::Opening) => WinMark::Opening,
-        Some(Phase::Open) => WinMark::Open,
-        None => WinMark::None,
-    }
 }
 
 /// F402-C2:此刻连在节点 `node` 上的「已连接」pane 的键。口径同 `connected_win_panes`,
@@ -29249,29 +29216,6 @@ mod tests {
             super::win_node_of(&tabs, 99, PaneId(1)).is_none(),
             "没有这个世代"
         );
-    }
-
-    /// F402-C3:标记要「phase 有 且 pane 是成员」。节点开着不等于每块 pane 都亮。
-    #[test]
-    fn the_title_mark_needs_both_the_phase_and_membership() {
-        use crate::win_link::{pane_key, Phase, WinMark};
-        let k = pane_key(1, 2);
-        let members = vec![("u@h:22".to_string(), k)];
-        let m = |ph, node, key| super::win_mark_of(ph, node, key, &members);
-        assert_eq!(m(Some(Phase::Open), Some("u@h:22"), k), WinMark::Open);
-        assert_eq!(m(Some(Phase::Opening), Some("u@h:22"), k), WinMark::Opening);
-        assert_eq!(
-            m(Some(Phase::Open), Some("u@h:22"), pane_key(1, 3)),
-            WinMark::None,
-            "不是成员"
-        );
-        assert_eq!(
-            m(Some(Phase::Open), Some("x@h:22"), k),
-            WinMark::None,
-            "别的节点"
-        );
-        assert_eq!(m(None, Some("u@h:22"), k), WinMark::None);
-        assert_eq!(m(Some(Phase::Open), None, k), WinMark::None);
     }
 
     /// **接线守护 / F338**:凡是改本实例隧道表的地方(起 / 收状态 / 停 / 随会话删除而停),

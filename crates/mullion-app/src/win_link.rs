@@ -451,15 +451,6 @@ pub enum WinMenu {
     Close,
 }
 
-/// 标签/窗格上的标记。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WinMark {
-    #[default]
-    None,
-    Opening,
-    Open,
-}
-
 /// 菜单形态判定:平台不支持压过一切,其次是该节点已有的 phase,最后才看能不能开始。
 pub fn menu_state(
     supported: bool,
