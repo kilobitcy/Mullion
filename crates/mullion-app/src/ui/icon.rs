@@ -63,7 +63,7 @@ pub enum Glyph {
     Layers,
     /// 上右下左两支箭头:隧道管理器。
     Tunnel,
-    /// F402:显示器 —— 圆角屏 + 底部短横座。标记「这块 pane 的节点已开 Windows 连接」。
+    /// F402/F403:微软四格窗徽标(2×2 实心方块)。标记「这块 pane 的节点的 Windows 连接」。
     WinLink,
     /// 箭头落进托盘:导入。
     Import,
@@ -434,21 +434,20 @@ fn menu_shapes(c: egui::Pos2, h: f32, glyph: Glyph, stroke: Stroke) -> Vec<Shape
             seg(p(1.0, 0.4), p(-1.0, 0.4)),
             line(vec![p(-0.55, 0.0), p(-1.0, 0.4), p(-0.55, 0.8)]),
         ],
-        // 圆角屏(去掉四角的折线,首尾同点)+ 底部一条短横座。
-        Glyph::WinLink => vec![
-            line(vec![
-                p(-0.8, -0.85),
-                p(0.8, -0.85),
-                p(1.0, -0.65),
-                p(1.0, 0.35),
-                p(0.8, 0.55),
-                p(-0.8, 0.55),
-                p(-1.0, 0.35),
-                p(-1.0, -0.65),
-                p(-0.8, -0.85),
-            ]),
-            seg(p(-0.5, 0.95), p(0.5, 0.95)),
-        ],
+        // 微软四格窗徽标:2×2 实心方块,中间留十字缝(用户指定用微软的窗户图标)。
+        Glyph::WinLink => {
+            let (a, b) = (-0.9, 0.9);
+            let g = 0.12; // 半缝宽
+            let sq = |x0: f32, y0: f32, x1: f32, y1: f32| {
+                fill(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)])
+            };
+            vec![
+                sq(a, a, -g, -g),
+                sq(g, a, b, -g),
+                sq(a, g, -g, b),
+                sq(g, g, b, b),
+            ]
+        }
         Glyph::Import => vec![
             tray(),
             seg(p(0.0, -1.0), p(0.0, 0.5)),
