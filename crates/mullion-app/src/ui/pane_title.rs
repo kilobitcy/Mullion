@@ -63,6 +63,8 @@ pub struct TitleView<'a> {
     pub attention: bool,
     /// F402:右键菜单该给什么(`win_link::menu_state`)。
     pub win_menu: crate::win_link::WinMenu,
+    /// F391/F403:手机图标形态(`phone_link::menu_state`)。`Hidden` 不占位。
+    pub phone: crate::phone_link::PhoneMenu,
 }
 
 /// ④:焦点分屏标题条上那层 accent 的不透明度。0.14 —— 够看出「这块亮一点」,
@@ -237,6 +239,10 @@ fn project_id(id: PaneId) -> egui::Id {
 fn win_icon_id(id: PaneId) -> egui::Id {
     egui::Id::new(("pane_title_win_link", id.0))
 }
+/// F391/F403:手机图标的 id(固定,理由同 `win_icon_id`)。
+fn phone_icon_id(id: PaneId) -> egui::Id {
+    egui::Id::new(("pane_title_phone_link", id.0))
+}
 /// F387:与标题条同款的 `×` 关闭按钮,给标题条之外的面板用(文件侧栏)。
 /// 外观与命中逻辑只此一份,不在别处另画一个对不上的。
 pub(crate) fn close_button(ui: &mut egui::Ui, id: egui::Id, t: &Theme) -> egui::Response {
@@ -385,6 +391,66 @@ fn link_icon(
     (resp, pick.filter(|_| once))
 }
 
+/// F391/F403:标题条上的手机图标。形态全由 `menu` 推导:灰 = 点击开启;转圈 = 连接中,点击取消;
+/// accent = 已连接,点击断开;warn = 隧道在但没设备,点击断开;暗 = 不可用。
+/// 调用方保证 `menu != Hidden`。尺寸与双击保护同 `link_icon`。
+fn phone_icon(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    menu: &crate::phone_link::PhoneMenu,
+    t: &Theme,
+) -> (egui::Response, Option<PhonePick>) {
+    use crate::phone_link::PhoneMenu;
+    let size = egui::Vec2::splat(BUTTON_SIZE) + egui::vec2(8.0, 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (pick, hover): (Option<PhonePick>, String) = match menu {
+        PhoneMenu::Idle => (Some(PhonePick::Start), "连接手机到此节点".into()),
+        PhoneMenu::Connecting => (Some(PhonePick::Stop), "正在连接手机,点击取消".into()),
+        PhoneMenu::Connected(m) => (Some(PhonePick::Stop), format!("手机已连接:{m},点击断开")),
+        PhoneMenu::Warn(r) => (Some(PhonePick::Stop), format!("{r},点击断开")),
+        PhoneMenu::Disabled(why) => (None, (*why).into()),
+        PhoneMenu::Hidden => (None, String::new()),
+    };
+    let sense = if pick.is_some() {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let resp = ui.interact(rect, id, sense);
+    let hot = pick.is_some() && resp.hovered();
+    if hot {
+        ui.painter()
+            .rect_filled(rect, 3.0, theme::c32(t.panel_head));
+    }
+    let color = theme::c32(match menu {
+        PhoneMenu::Connected(_) => t.accent,
+        PhoneMenu::Warn(_) => t.warn,
+        PhoneMenu::Idle if hot => t.fg_strong,
+        PhoneMenu::Idle => t.fg_muted,
+        PhoneMenu::Connecting | PhoneMenu::Disabled(_) | PhoneMenu::Hidden => t.fg_dim,
+    });
+    let glyph_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(BUTTON_SIZE));
+    if *menu == PhoneMenu::Connecting {
+        // 只有连接中要重绘(转圈);其余形态静止零帧(T3)。
+        ui.painter().add(crate::ui::icon::spinner(
+            glyph_rect,
+            ui.input(|i| i.time),
+            egui::Stroke::new(1.5, theme::c32(t.accent)),
+        ));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    } else {
+        ui.painter().extend(crate::ui::icon::shapes(
+            glyph_rect,
+            crate::ui::icon::Glyph::Phone,
+            egui::Stroke::new(1.5, color),
+        ));
+    }
+    let once = resp.clicked() && !resp.double_clicked() && !resp.triple_clicked();
+    let resp = resp.on_hover_text(hover);
+    (resp, pick.filter(|_| once))
+}
+
 /// F298:状态段里「国家」那一格 —— 唯一可点的一格。手动 `allocate` + `interact`
 /// 给固定 id,理由同 `small_action_button`:测试要 `ctx.read_response(id)`
 /// 精确取到它,自动 id 靠布局顺序生成,测不到。
@@ -487,6 +553,15 @@ pub struct TitleAction {
     pub swap: Option<(PaneId, PaneId)>,
     /// F402:右键菜单点了什么。`(pane, 动作)`,只是请求。
     pub win_menu: Option<(PaneId, WinMenuPick)>,
+    /// F391/F403:点了手机图标。只是请求。
+    pub phone: Option<(PaneId, PhonePick)>,
+}
+
+/// F391/F403:手机图标点下去做什么(由形态决定)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhonePick {
+    Start,
+    Stop,
 }
 
 /// F402:标题条右键菜单里的三个动作。
@@ -782,20 +857,36 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                     // F403:连接图标组,自成一块凹槽,紧贴三按钮凹槽左侧。**先于**端口格与
                     // 状态段加入:位置固定不随它们横跳,它们的 `stats_fit` 也自动扣掉这段宽。
                     // 抽屉不画(与右键菜单一致)。
-                    if !v.drawer && v.win_menu != crate::win_link::WinMenu::Hidden {
+                    let show_win = !v.drawer && v.win_menu != crate::win_link::WinMenu::Hidden;
+                    let show_phone = !v.drawer && v.phone != crate::phone_link::PhoneMenu::Hidden;
+                    if show_win || show_phone {
                         // 与三按钮凹槽之间的空隙来自两边各自的 GROUP_PAD + item_spacing(实测 8px),
                         // 不另加。
                         let slot = ui.painter().add(egui::Shape::Noop);
                         ui.add_space(crate::ui::toolbar::GROUP_PAD);
-                        let (win, pick) = link_icon(ui, win_icon_id(v.geom.id), v.win_menu, t);
-                        if let Some(p) = pick {
-                            action.win_menu = Some((v.geom.id, p));
+                        // 布局是从右往左加的:手机图标先加 = 在 Windows 图标右侧。
+                        // 两个图标共一块凹槽;Windows 为 Hidden(非 Windows 版)时手机单独成槽。
+                        let mut icons: Option<egui::Rect> = None;
+                        if show_phone {
+                            let (ph, pick) = phone_icon(ui, phone_icon_id(v.geom.id), &v.phone, t);
+                            if let Some(p) = pick {
+                                action.phone = Some((v.geom.id, p));
+                            }
+                            click_rects.push(ph.rect);
+                            icons = Some(ph.rect);
                         }
-                        // 可点与禁用都登记:在图标上按下拖动一律不算拖标题条(F324)。
-                        click_rects.push(win.rect);
+                        if show_win {
+                            let (win, pick) = link_icon(ui, win_icon_id(v.geom.id), v.win_menu, t);
+                            if let Some(p) = pick {
+                                action.win_menu = Some((v.geom.id, p));
+                            }
+                            // 可点与禁用都登记:在图标上按下拖动一律不算拖标题条(F324)。
+                            click_rects.push(win.rect);
+                            icons = Some(icons.map_or(win.rect, |r| r.union(win.rect)));
+                        }
                         ui.add_space(crate::ui::toolbar::GROUP_PAD);
-                        let link_group = win
-                            .rect
+                        let link_group = icons
+                            .expect("show_win 或 show_phone 至少一个")
                             .expand2(egui::vec2(crate::ui::toolbar::GROUP_PAD, 1.0))
                             .intersect(full);
                         ui.painter().set(
@@ -1321,6 +1412,7 @@ mod tests {
                 ports: None,
                 attention,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 show(
@@ -1374,6 +1466,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             };
             view.geom.title_px.h = title_h;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1436,6 +1529,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             let _ = ctx.run(Default::default(), |ctx| {
                 show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -1504,6 +1598,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let _ = ctx.run(Default::default(), |ctx| {
             show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -1563,6 +1658,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         click_button_with(&views, which)
     }
@@ -1727,6 +1823,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
@@ -1815,6 +1912,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -1863,6 +1961,7 @@ mod tests {
                 ports,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             let ctx = egui::Context::default();
             let t = crate::theme::MULLION_DARK;
@@ -1906,6 +2005,7 @@ mod tests {
             ports: Some(("CDP:9222".into(), "h".into())),
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -1944,6 +2044,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let ctx = egui::Context::default();
         let t = crate::theme::MULLION_DARK;
@@ -2011,6 +2112,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             let t = crate::theme::MULLION_DARK;
             let ctx = egui::Context::default();
@@ -2063,6 +2165,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let a = click_button_with(&views, country_id(PaneId(1)));
         assert_eq!(a.refresh_node, Some(PaneId(1)));
@@ -2174,6 +2277,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         let _ = ctx.run(Default::default(), |ctx| {
             show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -2225,6 +2329,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
         // 跑两帧:`Area` 默认 `fade_in`,第一帧 opacity 是 0,画的图形会被
         // painter 记成 `Shape::Noop`(egui-0.30 `painter.rs::Painter::add`),
@@ -2316,6 +2421,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             let _ = ctx.run(Default::default(), |ctx| {
                 show(ctx, &crate::theme::MULLION_DARK, &views);
@@ -2388,6 +2494,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             // 显式推进时间,而不是像 `run_title` 那样跑两帧靠墙钟走时间:
             // 这条测试要比较**颜色**,`fade_in` 半路上的不透明度会把 RGB
@@ -2492,6 +2599,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
 
             let ctx = egui::Context::default();
@@ -2565,6 +2673,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }];
 
         let ctx = egui::Context::default();
@@ -2686,6 +2795,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
             let ctx = egui::Context::default();
             let t = crate::theme::MULLION_DARK;
@@ -2823,6 +2933,7 @@ mod tests {
                 ports: None,
                 attention: false,
                 win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
             }];
 
             let ctx = egui::Context::default();
@@ -2920,6 +3031,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }
     }
 
@@ -3880,6 +3992,202 @@ mod tests {
             let mut v = three_views();
             v[0].win_menu = menu;
             let (r, _, _) = settled(&v, &[win_icon_id(PaneId(1))]);
+            let run = drag_run(&v, r[0].unwrap().center(), egui::pos2(600.0, 300.0), false);
+            assert!(
+                run.actions.iter().all(|a| a.swap.is_none()),
+                "{menu:?}:从图标上起拖触发了换位"
+            );
+        }
+    }
+
+    // ---- F391/F403 手机图标 ----
+
+    fn phone_view(
+        phone: crate::phone_link::PhoneMenu,
+        win: crate::win_link::WinMenu,
+    ) -> [TitleView<'static>; 1] {
+        let mut v = plain_view(geom_at(1, 0, 800), 1, false);
+        v.phone = phone;
+        v.win_menu = win;
+        [v]
+    }
+
+    /// 点下去做什么由形态决定。
+    ///
+    /// 自证会变红:`phone_icon` 里 Idle 与 Connected 的 pick 对调;或 `show` 不写 `action.phone`。
+    #[test]
+    fn clicking_the_phone_icon_starts_or_stops_by_state() {
+        use crate::phone_link::PhoneMenu;
+        for (menu, pick) in [
+            (PhoneMenu::Idle, PhonePick::Start),
+            (PhoneMenu::Connecting, PhonePick::Stop),
+            (PhoneMenu::Connected("Pixel".into()), PhonePick::Stop),
+            (PhoneMenu::Warn("未检测到设备".into()), PhonePick::Stop),
+        ] {
+            let a = click_button_with(
+                &phone_view(menu.clone(), crate::win_link::WinMenu::Hidden),
+                phone_icon_id(PaneId(1)),
+            );
+            assert_eq!(a.phone, Some((PaneId(1), pick)), "{menu:?}");
+            assert_eq!(a.win_menu, None);
+            assert_eq!(a.close, None);
+        }
+    }
+
+    /// 不可用时图标在、点不出动作。
+    ///
+    /// 自证会变红:`phone_icon` 里 `Disabled` 给 `Some(PhonePick::Start)`。
+    #[test]
+    fn a_disabled_phone_icon_is_drawn_but_does_nothing() {
+        let v = phone_view(
+            crate::phone_link::PhoneMenu::Disabled("先连上节点"),
+            crate::win_link::WinMenu::Hidden,
+        );
+        let a = click_button_with(&v, phone_icon_id(PaneId(1)));
+        assert_eq!(a.phone, None);
+    }
+
+    /// `Hidden`(抽屉)不画、不占位;抽屉标志同样不画。
+    ///
+    /// 自证会变红:去掉 `show` 里的 `v.phone != Hidden` 或 `!v.drawer` 判断。
+    #[test]
+    fn a_hidden_phone_icon_takes_no_room() {
+        use crate::phone_link::PhoneMenu;
+        use crate::win_link::WinMenu;
+        let ids = [
+            phone_icon_id(PaneId(1)),
+            close_id(PaneId(1)),
+            project_id(PaneId(1)),
+        ];
+        let (shown, g, _) = settled(&phone_view(PhoneMenu::Idle, WinMenu::Hidden), &ids);
+        assert!(shown[0].is_some());
+        assert_eq!(g.len(), 2, "手机单独成槽");
+        let (hidden, g, _) = settled(&phone_view(PhoneMenu::Hidden, WinMenu::Hidden), &ids);
+        assert_eq!(hidden[0], None);
+        assert_eq!(g.len(), 1);
+        assert_eq!(&hidden[1..], &shown[1..], "图标在场与否不该挪动三按钮");
+        let mut d = phone_view(PhoneMenu::Idle, WinMenu::Hidden);
+        d[0].drawer = true;
+        let (d, g, _) = settled(&d, &ids);
+        assert_eq!(d[0], None);
+        assert_eq!(g.len(), 1);
+    }
+
+    /// 手机图标在 Windows 图标右侧,两个共一块凹槽(总共仍是两块:连接槽 + 三按钮槽)。
+    ///
+    /// 自证会变红:把手机图标那段挪到 Windows 图标之后加入(位置对调);
+    /// 或给手机单独另起一块凹槽。
+    #[test]
+    fn the_phone_icon_sits_right_of_the_windows_icon_in_the_same_groove() {
+        use crate::phone_link::PhoneMenu;
+        use crate::win_link::WinMenu;
+        let v = phone_view(PhoneMenu::Idle, WinMenu::Start);
+        let (r, grooves, _) = settled(
+            &v,
+            &[
+                phone_icon_id(PaneId(1)),
+                win_icon_id(PaneId(1)),
+                project_id(PaneId(1)),
+            ],
+        );
+        let (phone, win, project) = (r[0].unwrap(), r[1].unwrap(), r[2].unwrap());
+        assert!(
+            win.right() <= phone.left(),
+            "手机不在 Windows 右侧:{win:?} {phone:?}"
+        );
+        assert_eq!(grooves.len(), 2, "{grooves:?}");
+        let link = *grooves.iter().find(|g| g.contains_rect(win)).unwrap();
+        assert!(
+            link.contains_rect(phone),
+            "手机不在同一块凹槽:{link:?} {phone:?}"
+        );
+        let btns = *grooves.iter().find(|g| g.contains_rect(project)).unwrap();
+        assert!(link.right() + 6.0 <= btns.left());
+    }
+
+    /// 双击只算一次。
+    ///
+    /// 自证会变红:去掉 `phone_icon` 里的 `!resp.double_clicked()`。
+    #[test]
+    fn a_double_click_on_the_phone_icon_acts_only_once() {
+        let v = phone_view(
+            crate::phone_link::PhoneMenu::Idle,
+            crate::win_link::WinMenu::Hidden,
+        );
+        let (r, _, ctx) = settled(&v, &[phone_icon_id(PaneId(1))]);
+        let at = r[0].unwrap().center();
+        let mut picks = Vec::new();
+        for t in [3.0, 3.1] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    ..click_at(at)
+                },
+                |ctx| picks.push(show(ctx, &crate::theme::MULLION_DARK, &v).phone),
+            );
+        }
+        assert_eq!(picks, vec![Some((PaneId(1), PhonePick::Start)), None]);
+    }
+
+    /// T3:只有 `Connecting` 要重绘(转圈),其余形态静置零额外重绘。
+    ///
+    /// 自证会变红:把 `phone_icon` 里的 `request_repaint_after` 挪到 `if` 之外无条件调用。
+    #[test]
+    fn only_the_connecting_phone_icon_asks_for_repaints() {
+        use crate::phone_link::PhoneMenu;
+        let run = |menu: PhoneMenu| {
+            let v = phone_view(menu, crate::win_link::WinMenu::Hidden);
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            let mut last = None;
+            for t in [0.0, 1.0, 1.1, 1.2, 1.3] {
+                last = Some(ctx.run(
+                    egui::RawInput {
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show(ctx, &crate::theme::MULLION_DARK, &v);
+                    },
+                ));
+            }
+            delay(&last.unwrap())
+        };
+        assert!(run(PhoneMenu::Connecting) <= std::time::Duration::from_millis(100));
+        for m in [
+            PhoneMenu::Idle,
+            PhoneMenu::Connected("P".into()),
+            PhoneMenu::Warn("w".into()),
+            PhoneMenu::Disabled("先连上节点"),
+        ] {
+            assert_eq!(run(m.clone()), std::time::Duration::MAX, "{m:?} 在空转(T3)");
+        }
+    }
+
+    /// 两个图标都在时 Area 仍恰好等于标题条宽度(不撑破)。
+    #[test]
+    fn two_link_icons_do_not_stretch_the_title_area() {
+        let mut v = plain_view(geom_with_title_width(1, 300), 1, false);
+        v.phone = crate::phone_link::PhoneMenu::Idle;
+        v.win_menu = crate::win_link::WinMenu::Start;
+        v.stats = wide_stats();
+        let (_, _, ctx) = settled(&[v], &[]);
+        let area = ctx
+            .memory(|m| m.area_rect(area_id(PaneId(1))))
+            .expect("标题条 Area 不见了");
+        assert!((area.width() - 300.0).abs() < 0.5, "{area:?}");
+    }
+
+    /// 在手机图标上按下拖动不算拖标题条。
+    ///
+    /// 自证会变红:`show` 里不把手机图标矩形放进 `click_rects`。
+    #[test]
+    fn pressing_on_the_phone_icon_never_starts_a_title_bar_drag() {
+        use crate::phone_link::PhoneMenu;
+        for menu in [PhoneMenu::Idle, PhoneMenu::Disabled("先连上节点")] {
+            let mut v = three_views();
+            v[0].phone = menu.clone();
+            let (r, _, _) = settled(&v, &[phone_icon_id(PaneId(1))]);
             let run = drag_run(&v, r[0].unwrap().center(), egui::pos2(600.0, 300.0), false);
             assert!(
                 run.actions.iter().all(|a| a.swap.is_none()),

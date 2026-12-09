@@ -367,6 +367,8 @@ pub fn elsewhere_running(
 /// F339:标题条上「这块 pane 的会话在远端开着哪些端口」的一格。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemotePort {
+    /// 徽标前缀:远程转发是 `CDP`(F339 的场景),手机通道是 `adb`。
+    pub label: &'static str,
     pub port: u16,
     pub hover: String,
 }
@@ -382,13 +384,15 @@ pub fn pane_remote_ports(
     use mullion_store::{RemoteTunnelState, TunnelKind};
     let mut out: Vec<RemotePort> = Vec::new();
     for r in records.iter().filter(|r| r.session_id == session) {
-        let TunnelKind::Remote {
-            target_host,
-            target_port,
-            ..
-        } = &r.kind
-        else {
-            continue;
+        let (label, target) = match &r.kind {
+            TunnelKind::Remote {
+                target_host,
+                target_port,
+                ..
+            } => ("CDP", format!("{target_host}:{target_port}")),
+            // F389:手机通道的「目标」是本机 adb server。
+            TunnelKind::Adb => ("adb", "本机 adb".to_string()),
+            _ => continue,
         };
         let owner = if let Some((_, st)) = local.iter().find(|(id, _)| *id == r.id) {
             // 本窗口有这条:以本窗口为准,别的窗口的上报不再参与。
@@ -405,16 +409,18 @@ pub fn pane_remote_ports(
             continue;
         };
         let name = if r.name.is_empty() {
-            format!("远程 {}", r.listen_port)
+            if label == "adb" {
+                format!("手机 (adb) {}", r.listen_port)
+            } else {
+                format!("远程 {}", r.listen_port)
+            }
         } else {
             r.name.clone()
         };
         out.push(RemotePort {
+            label,
             port: r.listen_port,
-            hover: format!(
-                "{name}:远端 {} → {target_host}:{target_port}({owner})",
-                r.listen_port
-            ),
+            hover: format!("{name}:远端 {} → {target}({owner})", r.listen_port),
         });
     }
     out.sort_by_key(|p| p.port);
@@ -426,8 +432,8 @@ pub fn pane_remote_ports(
 pub fn port_badge(ports: &[RemotePort]) -> Option<(String, String)> {
     let first = ports.first()?;
     let text = match ports.len() {
-        1 => format!("CDP:{}", first.port),
-        n => format!("CDP:{} +{}", first.port, n - 1),
+        1 => format!("{}:{}", first.label, first.port),
+        n => format!("{}:{} +{}", first.label, first.port, n - 1),
     };
     let hover = ports
         .iter()
@@ -737,10 +743,31 @@ mod tests {
         assert!(got[0].hover.contains("本窗口"));
     }
 
+    /// F389:运行中的手机通道也进标题条端口格,标签为 adb。
+    #[test]
+    fn a_running_adb_tunnel_is_badged_as_adb() {
+        let rec = TunnelRecord {
+            id: TunnelId(1),
+            session_id: SessionId(1),
+            listen_port: 15037,
+            name: String::new(),
+            note: String::new(),
+            autostart: false,
+            kind: mullion_store::TunnelKind::Adb,
+        };
+        let local = vec![(TunnelId(1), TunnelState::Running)];
+        let got = pane_remote_ports(SessionId(1), std::slice::from_ref(&rec), &local, &[]);
+        assert_eq!(port_badge(&got).unwrap().0, "adb:15037");
+        assert!(got[0].hover.contains("本机 adb"));
+        let stopped = vec![(TunnelId(1), TunnelState::Stopped)];
+        assert!(pane_remote_ports(SessionId(1), &[rec], &stopped, &[]).is_empty());
+    }
+
     /// F339:徽标文字——无/单个/多个。
     #[test]
     fn port_badge_folds_extra_ports() {
         let p = |port: u16| RemotePort {
+            label: "CDP",
             port,
             hover: format!("h{port}"),
         };

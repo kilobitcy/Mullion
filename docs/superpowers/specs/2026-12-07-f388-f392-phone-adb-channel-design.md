@@ -223,3 +223,19 @@ platform-tools,写进 F392 的说明。
 - 拒绝 / 超时文本在节点 `adb` 上的实际显示。
 - `winget install` 在用户机器上的实际行为(UAC、源不可达)。
 - HarmonyOS 下「仅充电」模式是否需要另开「仅充电模式下允许 ADB 调试」。
+
+## 实现偏差(2026-12-09,切片 3 落地时回填)
+
+1. **切片范围调整**:F391 的「找 `adb.exe` + `adb start-server`」与标题条手机图标并入切片 3
+   一起发版(不放点了没用的入口)。`winget` 安装、设置里的 adb 路径、隧道行手机状态文字、F392
+   `padb` 留给切片 4。
+2. **交付形态**:`mullion-ssh` 的远程转发目标改为 `RemoteTarget::{Tcp(host, port), Handoff(Handoff)}`,
+   `Handoff = Arc<dyn Fn(Duplex) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>`;
+   Handoff 任务跑在该转发自己的 `JoinSet` 里,随隧道停止一并 abort。ssh 仍只认字节流。
+3. **超时计时位置**:60 秒在**桥接任务**里计(从它发出询问那一刻起,与入队同刻),到点撤回弹窗
+   (`withdraw`)并回超时 `FAIL`;弹窗队列本身不计时。效果与原文一致,但计时不依赖 UI 帧。
+4. **「同类都允许」的清除点有两处**:`accept_tunnel_state`(重连 / 失败)与 `stop_tunnel`。
+   原计划只挂前者,但用户主动停止的隧道其 `Stopped` 事件按陈旧丢弃,不会走到那里。
+5. **节点半关写端**:节点发完即关写端(`exec-in` 之类)时,向 server 也半关,但继续把 server 的
+   回包送完再收工;原实现直接收工会截掉回包。
+6. **端口格标签**:F339 端口格对 Adb 隧道显示 `adb:15037`(`RemotePort.label`),与普通远程转发区分。

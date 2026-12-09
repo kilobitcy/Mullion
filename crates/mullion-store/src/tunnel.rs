@@ -73,7 +73,13 @@ pub enum TunnelKind {
     /// `-D`:本机 SOCKS5 代理,目标由每条连接自己携带,故无固定目标。
     /// **恒绑回环**:开放的无认证代理与「暴露一个已知目标」是两类风险(设计 D5)。
     Dynamic,
+    /// F389:手机通道。`-R`,节点侧恒绑 `127.0.0.1:listen_port`(默认 15037),回连交给
+    /// 进程内 adb 过滤器,另一头是本机 `127.0.0.1:5037`。无字段:目标与绑定都写死。
+    Adb,
 }
+
+/// F389:手机通道在节点侧的默认侦听端口。
+pub const ADB_NODE_PORT: u16 = 15037;
 
 /// 一条隧道。自身不含主机/认证 —— 那些全部来自 `session_id` 指向的会话。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +192,21 @@ mod tests {
                 expose: false,
             },
         }
+    }
+
+    /// F389:手机隧道是无字段变体;TOML 往返不丢、不带多余键。
+    #[test]
+    fn an_adb_tunnel_round_trips_as_a_bare_kind() {
+        let mut t = local();
+        t.listen_port = ADB_NODE_PORT;
+        t.kind = TunnelKind::Adb;
+        assert!(!t.links_host_sshd());
+        let w = Wrap { tunnel: vec![t] };
+        let text = toml::to_string(&w).unwrap();
+        assert!(text.contains("kind = \"adb\""), "{text}");
+        assert!(!text.contains("target_"), "{text}");
+        let back: Wrap = toml::from_str(&text).unwrap();
+        assert_eq!(back, w);
     }
 
     /// F401:旧配置没有这个字段,读出来必须是 false —— 默认不联动 sshd。

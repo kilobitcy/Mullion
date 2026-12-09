@@ -20,6 +20,8 @@ pub enum TunnelKindUi {
     Local,
     Remote,
     Dynamic,
+    /// F389:手机通道,无目标、无暴露位(表单细节见 Task 8)。
+    Adb,
 }
 
 impl TunnelKindUi {
@@ -29,6 +31,7 @@ impl TunnelKindUi {
             TunnelKindUi::Local => "本地转发 (-L)",
             TunnelKindUi::Remote => "远程转发 (-R)",
             TunnelKindUi::Dynamic => "动态转发 (-D, SOCKS5)",
+            TunnelKindUi::Adb => "手机 (adb)",
         }
     }
 }
@@ -109,6 +112,13 @@ impl TunnelEditorBuffer {
                 false,
                 false,
             ),
+            TunnelKind::Adb => (
+                TunnelKindUi::Adb,
+                String::new(),
+                String::new(),
+                false,
+                false,
+            ),
         };
         Self {
             session_id: Some(rec.session_id),
@@ -149,6 +159,7 @@ pub fn build_tunnel_draft(buf: &TunnelEditorBuffer) -> Result<TunnelDraft, Strin
     let listen_port = parse_port(&buf.listen_port, "侦听端口")?;
     let kind = match buf.kind {
         TunnelKindUi::Dynamic => TunnelKind::Dynamic,
+        TunnelKindUi::Adb => TunnelKind::Adb,
         TunnelKindUi::Local | TunnelKindUi::Remote => {
             let host = buf.target_host.trim();
             if host.is_empty() {
@@ -213,7 +224,7 @@ pub(crate) struct PortClash {
 
 /// 侦听在本机的才参与查重:`-L`(含对外开放)与 `-D`(恒回环)。`-R` 侦听在远端。
 fn listens_locally(kind: TunnelKindUi) -> bool {
-    kind != TunnelKindUi::Remote
+    !matches!(kind, TunnelKindUi::Remote | TunnelKindUi::Adb)
 }
 
 /// F370:表单当前的侦听端口是否撞上了**另一条**本地侦听的隧道。
@@ -307,6 +318,13 @@ fn wording(kind: TunnelKindUi) -> Wording {
             resolver: "",
             expose: "",
         },
+        TunnelKindUi::Adb => Wording {
+            listen: "节点侧侦听端口",
+            listen_hint: "节点上的 adb 指向它自己的这个端口,流量从本机发出",
+            target: "",
+            resolver: "",
+            expose: "",
+        },
     }
 }
 
@@ -340,7 +358,7 @@ pub(crate) fn expose_warning(buf: &TunnelEditorBuffer) -> Option<(ExposeTone, St
     };
     match buf.kind {
         // 类型上就没有 `expose` 字段,这一段整块不画。
-        TunnelKindUi::Dynamic => None,
+        TunnelKindUi::Dynamic | TunnelKindUi::Adb => None,
         TunnelKindUi::Local => Some((
             ExposeTone::Danger,
             format!(
@@ -419,6 +437,21 @@ pub(crate) fn note_field_id() -> egui::Id {
 }
 
 /// 右栏在隧道模式下的渲染。
+/// F389:手机类型的规则说明末句。必须把「护栏」与「不是安全边界」说在一起。
+const ADB_GUARDRAIL_NOTE: &str =
+    "其余全部放行。这是防误操作的护栏,不是安全边界:被攻破的节点等于拿到手机的完整 adb 权限。";
+
+/// F389:类型刚切到手机且端口还空着时,填节点侧默认端口。只在「切换」那一刻填,
+/// 用户之后清空端口不会被塞回去。
+pub(crate) fn apply_kind_defaults(buf: &mut TunnelEditorBuffer, before: TunnelKindUi) {
+    if buf.kind == TunnelKindUi::Adb
+        && before != TunnelKindUi::Adb
+        && buf.listen_port.trim().is_empty()
+    {
+        buf.listen_port = mullion_store::ADB_NODE_PORT.to_string();
+    }
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -471,6 +504,7 @@ pub(super) fn show(
             form::section(ui, t, "会话管理器/右栏", "转发", &mut first);
             form::grid(ui, "tunnel_forward", |ui| {
                 form::required(ui, t, "类型");
+                let kind_before = buf.kind;
                 egui::ComboBox::from_id_salt("tunnel_kind")
                     .selected_text(buf.kind.label())
                     .show_ui(ui, |ui| {
@@ -478,12 +512,14 @@ pub(super) fn show(
                             TunnelKindUi::Local,
                             TunnelKindUi::Remote,
                             TunnelKindUi::Dynamic,
+                            TunnelKindUi::Adb,
                         ] {
                             // 切类型**不清空** `listen_port`/`note`:那两个字段三种类型
                             // 都有,切一下就把用户填的端口抹掉是无谓的返工。
                             ui.selectable_value(&mut buf.kind, k, k.label());
                         }
                     });
+                apply_kind_defaults(buf, kind_before);
                 ui.end_row();
 
                 form::required(ui, t, "经由会话");
@@ -551,7 +587,7 @@ pub(super) fn show(
                 // F117 绑定安全。`Dynamic` 这一段整块不画 —— 它在类型上就没有
                 // `expose` 字段(见 `TunnelKind::Dynamic`),画一个写不进数据的勾选框
                 // 只会让人以为动态转发也能对外开放。
-                if buf.kind != TunnelKindUi::Dynamic {
+                if !matches!(buf.kind, TunnelKindUi::Dynamic | TunnelKindUi::Adb) {
                     ui.label("");
                     ui.checkbox(&mut buf.expose, w.expose);
                     ui.end_row();
@@ -570,7 +606,7 @@ pub(super) fn show(
                 }
             });
 
-            if buf.kind != TunnelKindUi::Dynamic {
+            if !matches!(buf.kind, TunnelKindUi::Dynamic | TunnelKindUi::Adb) {
                 form::section(ui, t, "会话管理器/右栏", "目标", &mut first);
                 form::grid(ui, "tunnel_target", |ui| {
                     form::required(ui, t, w.target);
@@ -596,6 +632,27 @@ pub(super) fn show(
 
                     ui.label("");
                     ui.colored_label(theme::c32(t.fg_dimmer), w.resolver);
+                    ui.end_row();
+                });
+            }
+
+            if buf.kind == TunnelKindUi::Adb {
+                form::section(ui, t, "会话管理器/右栏", "规则", &mut first);
+                form::grid(ui, "tunnel_adb_rules", |ui| {
+                    for (title, class) in [
+                        ("拒绝", mullion_adb::Class::Deny),
+                        ("询问", mullion_adb::Class::Ask),
+                    ] {
+                        ui.label(title);
+                        ui.vertical(|ui| {
+                            for r in mullion_adb::RULES.iter().filter(|r| r.class == class) {
+                                ui.label(r.what);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("");
+                    ui.colored_label(theme::c32(t.fg_dimmer), ADB_GUARDRAIL_NOTE);
                     ui.end_row();
                 });
             }
@@ -864,6 +921,29 @@ mod tests {
         assert_eq!(draft.kind, TunnelKind::Dynamic);
     }
 
+    /// F389:手机类型与 `TunnelKind::Adb` 双向映射,不带目标与暴露位。
+    #[test]
+    fn the_adb_kind_maps_both_ways_without_target() {
+        let mut buf = filled(TunnelKindUi::Adb);
+        buf.expose = true;
+        let draft = build_tunnel_draft(&buf).unwrap();
+        assert_eq!(draft.kind, TunnelKind::Adb);
+        assert_eq!(TunnelKindUi::Adb.label(), "手机 (adb)");
+        let rec = mullion_store::TunnelRecord {
+            id: mullion_store::TunnelId(1),
+            session_id: draft.session_id,
+            listen_port: draft.listen_port,
+            name: draft.name,
+            note: draft.note,
+            autostart: draft.autostart,
+            kind: draft.kind,
+        };
+        assert_eq!(
+            TunnelEditorBuffer::from_record(&rec).kind,
+            TunnelKindUi::Adb
+        );
+    }
+
     #[test]
     fn local_and_remote_keep_their_target_and_expose() {
         for (ui, expect_local) in [(TunnelKindUi::Local, true), (TunnelKindUi::Remote, false)] {
@@ -882,7 +962,7 @@ mod tests {
                     expose,
                     ..
                 } => !expect_local && target_host == "db.internal" && target_port == 3306 && expose,
-                TunnelKind::Dynamic => false,
+                TunnelKind::Dynamic | TunnelKind::Adb => false,
             };
             assert!(ok, "{}: 目标或暴露位丢了", ui.label());
         }
@@ -1150,6 +1230,50 @@ mod tests {
         let texts = rendered_texts(filled(TunnelKindUi::Dynamic), &[]);
         assert!(has(&texts, "侦听"), "侦听节该在: {texts:?}");
         assert!(!has(&texts, "目标"), "动态转发不该画目标节: {texts:?}");
+    }
+
+    /// F389:手机类型不画目标节,切过去时空端口填 15037,draft 为 `TunnelKind::Adb`。
+    #[test]
+    fn an_adb_draft_has_no_target_and_defaults_to_15037() {
+        let mut buf = filled(TunnelKindUi::Local);
+        buf.listen_port.clear();
+        let before = buf.kind;
+        buf.kind = TunnelKindUi::Adb;
+        apply_kind_defaults(&mut buf, before);
+        assert_eq!(buf.listen_port, "15037");
+        // 已有端口不被覆盖;已在 Adb 上清空也不回填。
+        let mut kept = filled(TunnelKindUi::Local);
+        kept.kind = TunnelKindUi::Adb;
+        apply_kind_defaults(&mut kept, TunnelKindUi::Local);
+        assert_eq!(kept.listen_port, "3306");
+        buf.listen_port.clear();
+        apply_kind_defaults(&mut buf, TunnelKindUi::Adb);
+        assert!(buf.listen_port.is_empty());
+
+        let draft = build_tunnel_draft(&{
+            let mut b = filled(TunnelKindUi::Adb);
+            b.listen_port = "15037".into();
+            b
+        })
+        .unwrap();
+        assert_eq!(draft.kind, TunnelKind::Adb);
+        let texts = rendered_texts(filled(TunnelKindUi::Adb), &[]);
+        assert!(!has(&texts, "目标"), "手机类型不该画目标节: {texts:?}");
+    }
+
+    /// F389:规则说明列全每条规则,并声明这是护栏而非安全边界。
+    #[test]
+    fn the_adb_form_explains_the_rules_and_that_it_is_a_guardrail() {
+        let texts = rendered_texts(filled(TunnelKindUi::Adb), &[]);
+        assert!(has(&texts, "护栏"), "{texts:?}");
+        assert!(has(&texts, "不是安全边界"), "{texts:?}");
+        for r in mullion_adb::RULES.iter() {
+            assert!(has(&texts, r.what), "规则未列出 {}: {texts:?}", r.what);
+        }
+        assert!(
+            has_exact(&texts, "拒绝") && has_exact(&texts, "询问"),
+            "{texts:?}"
+        );
     }
 
     /// 端口填错了要**当场**在字段下方说,而不是等用户点了保存再从顶部

@@ -65,6 +65,8 @@ pub enum Glyph {
     Tunnel,
     /// F402/F403:微软四格窗徽标(2×2 实心方块)。标记「这块 pane 的节点的 Windows 连接」。
     WinLink,
+    /// F391/F403:手机 —— 竖长外框 + 底部 home 键圆点。标记「把手机借给这块 pane 的节点」。
+    Phone,
     /// 箭头落进托盘:导入。
     Import,
     /// 箭头从托盘出来:导出。
@@ -111,6 +113,7 @@ impl Glyph {
         Glyph::Layers,
         Glyph::Tunnel,
         Glyph::WinLink,
+        Glyph::Phone,
         Glyph::Import,
         Glyph::Export,
         Glyph::Document,
@@ -353,6 +356,7 @@ pub fn shapes(rect: Rect, glyph: Glyph, stroke: Stroke) -> Vec<Shape> {
         | Glyph::Layers
         | Glyph::Tunnel
         | Glyph::WinLink
+        | Glyph::Phone
         | Glyph::Import
         | Glyph::Export
         | Glyph::Document
@@ -448,6 +452,16 @@ fn menu_shapes(c: egui::Pos2, h: f32, glyph: Glyph, stroke: Stroke) -> Vec<Shape
                 sq(g, g, b, b),
             ]
         }
+        Glyph::Phone => vec![
+            line(vec![
+                p(-0.55, -1.0),
+                p(0.55, -1.0),
+                p(0.55, 1.0),
+                p(-0.55, 1.0),
+                p(-0.55, -1.0),
+            ]),
+            Shape::circle_filled(p(0.0, 0.68), h * 0.09, stroke.color),
+        ],
         Glyph::Import => vec![
             tray(),
             seg(p(0.0, -1.0), p(0.0, 0.5)),

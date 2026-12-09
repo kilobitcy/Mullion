@@ -1,4 +1,5 @@
 //! egui UI 构建,与 app 事件循环解耦。build_ui 每帧在 egui ctx.run 闭包里调。
+pub mod adb_ask;
 pub mod annotate;
 pub mod badge;
 pub mod chrome;
@@ -316,6 +317,13 @@ pub struct UiState {
     pub win_link_confirm: Option<(u64, mullion_core::layout::PaneId, String)>,
     /// F402:确认框的回答。`Some(true)` = 确认开启;`Some(false)` = 取消。
     pub win_link_confirm_reply: Option<bool>,
+    /// F390:手机通道的询问队列。队首就是弹窗显示的那条;`Pending` 里的 oneshot 发送端
+    /// 随条目放在这里(`UserEvent` 本来就不派生 Clone/Debug,发送端直接随事件搬进来)。
+    pub adb_ask: crate::adb_ask::AskQueue,
+    /// F390:队首的请求文本是否展开全文。换队首时由 app.rs 复位。
+    pub adb_ask_expanded: bool,
+    /// F390:弹窗的回答。只承载意图,`queue.answer` 在 app.rs 施加点做。
+    pub adb_ask_reply: Option<(crate::adb_ask::AskId, crate::adb_ask::Choice)>,
     /// F402:开启成功后的底部小卡片标题。`Some` = 卡片开着。**非模态**,不进 `Modal`。
     pub win_link_card: Option<String>,
 
@@ -793,6 +801,8 @@ pub struct UiActions {
     pub refresh_node_pane: Option<mullion_core::layout::PaneId>,
     /// F402:点了 pane 标题条右键菜单里的 Windows 连接项。只是**请求**。
     pub win_menu_pane: Option<(mullion_core::layout::PaneId, pane_title::WinMenuPick)>,
+    /// F391/F403:点了 pane 标题条上的手机图标。只是**请求**。
+    pub phone_pane: Option<(mullion_core::layout::PaneId, pane_title::PhonePick)>,
     /// F402:成功卡片上点了「复制文字」。只是请求,剪贴板在 app.rs 写(同 `copy_last_error`)。
     pub win_link_card_copy: bool,
     /// F324:把 `.0` 那块 pane 拖到 `.1` 那块上松手 —— 请求两块换位。
@@ -1323,6 +1333,24 @@ pub fn build_ui(
     if let Some((_, _, subject)) = ui_state.win_link_confirm.clone() {
         win_link_confirm::show(ctx, &subject, &mut ui_state.win_link_confirm_reply);
     }
+    // F390:手机通道询问。模态,画在 F402 之后(最晚画 = 盖在最上面)。
+    if let Some(p) = ui_state.adb_ask.front() {
+        let (id, node, what, summary) = (p.id, p.node.clone(), p.rule.what, p.summary.clone());
+        let v = adb_ask::View {
+            id,
+            armed_in: ui_state.adb_ask.armed_in(std::time::Instant::now()),
+            node: &node,
+            what,
+            summary: &summary,
+            more: ui_state.adb_ask.more(),
+        };
+        adb_ask::show(
+            ctx,
+            &v,
+            &mut ui_state.adb_ask_expanded,
+            &mut ui_state.adb_ask_reply,
+        );
+    }
     // F402:成功卡片(非模态)。dismiss 就地清;复制只举手。
     if let Some(title) = ui_state.win_link_card.clone() {
         let out = win_link_card::show(ctx, &title);
@@ -1448,6 +1476,7 @@ pub fn build_ui(
     actions.pick_project_pane = title_action.pick_project;
     actions.refresh_node_pane = title_action.refresh_node;
     actions.win_menu_pane = title_action.win_menu;
+    actions.phone_pane = title_action.phone;
     actions.swap_panes = title_action.swap;
 
     // F100 标注模式:**必须是最后一步**。它要读的是本帧所有 `annotate::mark()`
@@ -2266,6 +2295,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }
     }
 

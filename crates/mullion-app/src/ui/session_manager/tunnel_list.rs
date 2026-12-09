@@ -41,6 +41,7 @@ pub(crate) fn forward_summary(rec: &TunnelRecord) -> String {
             ..
         } => format!("远端 {} → {}:{}", rec.listen_port, target_host, target_port),
         TunnelKind::Dynamic => format!("动态 {} (SOCKS5)", rec.listen_port),
+        TunnelKind::Adb => format!("手机 (adb) {} → 本机 adb", rec.listen_port),
     }
 }
 
@@ -89,6 +90,7 @@ pub(crate) fn forward_line(rec: &TunnelRecord) -> String {
             }
         ),
         TunnelKind::Dynamic => format!("动态 :{} (SOCKS5)", rec.listen_port),
+        TunnelKind::Adb => format!("手机 (adb) :{} → 本机 adb", rec.listen_port),
     }
 }
 

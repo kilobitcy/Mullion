@@ -56,6 +56,26 @@ macro_rules! mark_ui_dirty {
 /// `Debug`,故 `UserEvent` 同样不派生 Debug(winit `ApplicationHandler<T>` 只要求 `T: 'static`)。
 pub enum UserEvent {
     Wake,
+    /// F390:手机通道桥接任务请求询问。`reply` 随事件搬进 App 的询问队列
+    /// (`UserEvent` 本就不派生 Clone/Debug,oneshot 发送端直接放进来,无需包装)。
+    AdbAsk {
+        id: crate::adb_ask::AskId,
+        tunnel: mullion_store::TunnelId,
+        rule: &'static mullion_adb::Rule,
+        summary: String,
+        reply: tokio::sync::oneshot::Sender<mullion_adb::Verdict>,
+    },
+    /// F390:桥接侧撤回(超时/Gate 自行拒绝/连接断开)。
+    AdbAskWithdraw {
+        id: crate::adb_ask::AskId,
+    },
+    /// F391:标题条手机图标点「开启」后,本机 adb server 确保就绪的结果。
+    AdbServerReady {
+        sid: SessionId,
+        result: Result<(), String>,
+    },
+    /// F391:一次设备列表查询的结果(只在有手机隧道运行时才查)。
+    AdbDevices(Result<mullion_adb::DeviceStatus, String>),
     /// 异步 connect 成功:**已建立连接**本身的 `Handle`(F35:同一条连接上后续
     /// 分屏另开 channel 要复用它)。`Arc` 是因为 russh 的 `Handle` 没实现
     /// `Clone`,只有 `Drop`(释放即断连)。
@@ -611,6 +631,9 @@ async fn settle_retiring(
 /// 取一分钟:算一次指纹是读几十 KB + 一次 sha256(微秒级),一分钟一次在
 /// profile 行里看不见;而它决定的是「到点之后最晚多久会真的推出去」,
 /// 再长就会让用户点完设置等半天看不到动静。
+/// 单条手机隧道同时桥接的连接数上限(F390)。
+const MAX_ADB_BRIDGES: usize = 32;
+
 const CLOUD_POLL_MS: u64 = 60_000;
 
 /// F163:一条在途的 attach 校验。
@@ -2678,6 +2701,14 @@ pub struct App {
     >,
     /// F338:上一次读别的实例隧道状态的时刻。
     tunnel_others_read_at: Instant,
+    /// F391:最近一次设备列表查询结果。`None` = 没有手机隧道在跑 / 还没查到。
+    adb_device: Option<Result<mullion_adb::DeviceStatus, String>>,
+    /// F391:正在 `ensure_server` 的会话(图标转圈)。
+    adb_starting: std::collections::HashSet<SessionId>,
+    /// F391:上一次发起(或收到)设备查询的时刻。`None` = 该立刻查一次。
+    adb_poll_at: Option<Instant>,
+    /// F391:查询在途 —— 在途时不再发、也不排唤醒(结果事件会唤醒事件循环)。
+    adb_poll_inflight: bool,
     /// F368:库打开后自动拉起的队列。`None` = 没打开过库 / CLI 直连 /
     /// 多开时锁被别的实例抢走。
     tunnel_autostart: Option<crate::tunnels::Autostart>,
@@ -2849,6 +2880,8 @@ pub struct App {
     win_open_seq: u64,
     /// 运行中的远程转发里,本机目标此刻连不上的那些(隧道行改黄并写明)。
     tunnel_target_faults: crate::tunnels::TargetFaults,
+    /// F389:手机通道询问编号,每条入站连接取一个。
+    adb_ask_seq: Arc<std::sync::atomic::AtomicU64>,
     /// F6/设计 D23:用户想把键盘焦点放在哪一侧(终端 / 文件面板)。**只是意愿,
     /// 不是这一帧的真实生效值**——能否兑现取决于面板此刻在不在(见
     /// `effective_focus` 按上下文夹紧的说明)。默认终端,与迁移前行为一致。
@@ -3210,6 +3243,11 @@ enum Modal {
     ///
     /// **不进 `touched_store`**:它只写本机配置目录里的确认记录,不碰会话库。
     WinLinkConfirm,
+    /// F390:节点请求操作手机的询问框。有「允许」类按钮,空格/回车会激活 —— 不算模态的话
+    /// 按键既漏给远端 shell、又可能误放行(T8)。Esc = 拒绝,回车不绑定任何按钮。
+    ///
+    /// **不进 `touched_store`**:队列在内存里,不碰会话库。
+    AdbAsk,
 }
 
 impl Modal {
@@ -3242,6 +3280,7 @@ impl Modal {
         Modal::TunnelPopup,
         Modal::HostSshdConsent,
         Modal::WinLinkConfirm,
+        Modal::AdbAsk,
     ];
 }
 
@@ -3286,6 +3325,7 @@ const DISMISS_ORDER: &[Modal] = &[
 ///   此刻在传输面板里可能已经看不见了。
 /// - `HostSshdConsent`(F401):同 `Paste`,走 `egui::Modal` 自带的遮罩点击。
 /// - `WinLinkConfirm`(F402):同 `HostSshdConsent`。
+/// - `AdbAsk`(F390):同 `HostSshdConsent`;遮罩点击与 Esc 一样 = 拒绝(安全侧)。
 ///
 /// **这张表只作文档与完备性对照**(见下面
 /// `every_dialog_is_either_in_the_dismiss_order_or_explicitly_exempt`),
@@ -3296,6 +3336,7 @@ const DISMISS_ORDER: &[Modal] = &[
 const DISMISS_EXEMPT: &[Modal] = &[
     Modal::HostSshdConsent,
     Modal::WinLinkConfirm,
+    Modal::AdbAsk,
     Modal::Unlock,
     Modal::HostKey,
     Modal::Editor,
@@ -3378,6 +3419,8 @@ fn draft_baseline_is_in_vault(m: Modal) -> bool {
         Modal::HostSshdConsent => false,
         // F402:同上,确认记录在本机配置目录。
         Modal::WinLinkConfirm => false,
+        // F390:同上,队列只在内存里。
+        Modal::AdbAsk => false,
         // F46-a:迁移包弹窗里只有一串口令,库里的表跟它没有任何对应关系
         // (导入那一刻是整份替换磁盘文件,内存里的库根本不参与)。
         Modal::Pack => false,
@@ -3426,6 +3469,7 @@ fn dismiss_areas(ui: &crate::ui::UiState, m: Modal) -> Option<Vec<egui::Id>> {
     match m {
         Modal::HostSshdConsent
         | Modal::WinLinkConfirm
+        | Modal::AdbAsk
         | Modal::Unlock
         | Modal::HostKey
         | Modal::Editor
@@ -3596,6 +3640,10 @@ impl App {
             woke_at_secs: None,
             tunnel_published: None,
             tunnel_others_read_at: Instant::now(),
+            adb_device: None,
+            adb_starting: Default::default(),
+            adb_poll_at: None,
+            adb_poll_inflight: false,
             tunnel_autostart: None,
             tunnel_autostart_lock: None,
             started_at_secs: mullion_store::now_secs(),
@@ -3646,6 +3694,7 @@ impl App {
             win_open: Default::default(),
             win_open_seq: 0,
             tunnel_target_faults: Default::default(),
+            adb_ask_seq: Default::default(),
             focus: shell::input_route::Focus::default(),
             // F56:默认 4 条并发。可配 UI 是 D2-c 的欠账,先按设计定的默认值走。
             transfer: TransferState::new(),
@@ -4774,6 +4823,131 @@ impl App {
         crate::tunnels::others_wake(self.tunnel_page_visible(), self.tunnel_others_read_at)
     }
 
+    /// F391:有手机隧道在跑吗(设备轮询的唯一开关)。
+    fn adb_tunnel_running(&self) -> bool {
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        crate::phone_link::any_adb_running(store.tunnels(), &self.tunnels.snapshot())
+    }
+
+    /// F391:设备轮询。**只在有手机隧道运行时**发查询,间隔同 F338
+    /// (`others_poll_interval`:15 秒,隧道页看得见时 2 秒);不是每帧(T3)。
+    /// 没有手机隧道时清掉结果与计时,隧道刚变 Running 时 `adb_poll_at == None` = 立刻查一次。
+    /// 查询在途时不重发;结果事件到达时才重新起算。
+    fn tick_adb_poll(&mut self) {
+        if !self.adb_tunnel_running() {
+            self.adb_poll_at = None;
+            if self.adb_device.take().is_some() {
+                self.request_ui_redraw();
+            }
+            return;
+        }
+        let due = !self.adb_poll_inflight
+            && self.adb_poll_at.is_none_or(|t| {
+                t.elapsed() >= crate::tunnels::others_poll_interval(self.tunnel_page_visible())
+            });
+        if !due {
+            return;
+        }
+        self.adb_poll_at = Some(Instant::now());
+        self.adb_poll_inflight = true;
+        let proxy = self.proxy.clone();
+        self._runtime.spawn(async move {
+            let r = crate::adb_host::query(crate::adb_host::SERVER).await;
+            let _ = proxy.send_event(UserEvent::AdbDevices(r));
+        });
+    }
+
+    /// F391:下一次设备查询的时刻。查询在途 / 没有手机隧道 = `None`(不排唤醒,
+    /// 在途的结果事件自己会唤醒事件循环)。`adb_poll_at` 总是刚被 `tick_adb_poll`
+    /// 置为「现在」或收结果时刷新,所以算出的时刻必在未来,不会造成忙转(T7)。
+    fn adb_poll_wake(&self) -> Option<Instant> {
+        if self.adb_poll_inflight || !self.adb_tunnel_running() {
+            return None;
+        }
+        let at = self.adb_poll_at?;
+        Some(at + crate::tunnels::others_poll_interval(self.tunnel_page_visible()))
+    }
+
+    fn accept_adb_devices(&mut self, r: Result<mullion_adb::DeviceStatus, String>) {
+        self.adb_poll_inflight = false;
+        self.adb_poll_at = Some(Instant::now());
+        // 隧道已停就不留结果(那一刻的 `tick_adb_poll` 也会清,这里防在途结果回填)。
+        let r = self.adb_tunnel_running().then_some(r);
+        if r != self.adb_device {
+            self.adb_device = r;
+            self.request_ui_redraw();
+        }
+    }
+
+    /// F391:点「开启」——先确保本机 adb server 在跑,结果走 `AdbServerReady`。
+    fn begin_phone_open(&mut self, sid: SessionId) {
+        if !self.adb_starting.insert(sid) {
+            return;
+        }
+        self.request_ui_redraw();
+        let proxy = self.proxy.clone();
+        self._runtime.spawn(async move {
+            let result = crate::adb_host::ensure_server().await;
+            let _ = proxy.send_event(UserEvent::AdbServerReady { sid, result });
+        });
+    }
+
+    /// F391:server 就绪后,复用或新建该会话的手机隧道并启动。
+    fn on_adb_server_ready(&mut self, sid: SessionId, result: Result<(), String>) {
+        // 点图标取消过了:这条是迟到的结果,丢掉。
+        if !self.adb_starting.remove(&sid) {
+            return;
+        }
+        self.request_ui_redraw();
+        if let Err(e) = result {
+            self.ui.set_error(e);
+            return;
+        }
+        let Some(store) = self.store.as_mut() else {
+            self.ui.set_error("库未打开".into());
+            return;
+        };
+        let id = match crate::phone_link::adb_record_of(store.tunnels(), sid) {
+            Some(r) => r.id,
+            None => {
+                let port = crate::phone_link::pick_port(store.tunnels(), sid);
+                let id = store.add_tunnel(mullion_store::TunnelDraft {
+                    session_id: sid,
+                    listen_port: port,
+                    name: "手机".into(),
+                    note: String::new(),
+                    autostart: false,
+                    kind: mullion_store::TunnelKind::Adb,
+                });
+                if let Err(e) = store.save() {
+                    self.ui.set_error(format!("保存隧道失败:{e}"));
+                    return;
+                }
+                id
+            }
+        };
+        if let Err(e) = self.start_tunnel(id, crate::tunnels::StartMode::Manual) {
+            self.ui.set_error(e);
+        }
+    }
+
+    /// F391:点「停止」——取消在途的 `ensure_server`,并停掉该会话运行中的手机隧道。
+    fn phone_stop(&mut self, sid: SessionId) {
+        self.adb_starting.remove(&sid);
+        let id = self
+            .store
+            .as_ref()
+            .and_then(|s| crate::phone_link::adb_record_of(s.tunnels(), sid).map(|r| r.id));
+        if let Some(id) = id {
+            self.forget_tunnel_autostart(id);
+            self.stop_tunnel(id);
+            self.publish_tunnel_state(false);
+        }
+        self.request_ui_redraw();
+    }
+
     /// F124:该配的连接配一遍 tmux 状态上报。
     ///
     /// 每次空闲都跑一遍,但真正的活只有「几个原子读 + 一次减法」——
@@ -5451,6 +5625,7 @@ impl App {
             self.node_stats_wake(blink_now),
             self.transfer_auto_clear_wake(blink_now),
             self.tunnel_others_wake(),
+            self.adb_poll_wake(),
         ]
         .into_iter()
         .flatten()
@@ -5561,6 +5736,8 @@ impl App {
             Modal::HostSshdConsent => self.ui.host_sshd_consent.is_some(),
             // F402:见 `Modal::WinLinkConfirm` 的说明(T8)。
             Modal::WinLinkConfirm => self.ui.win_link_confirm.is_some(),
+            // F390:见 `Modal::AdbAsk` 的说明(T8)。
+            Modal::AdbAsk => !self.ui.adb_ask.is_empty(),
         })
     }
 
@@ -5612,6 +5789,8 @@ impl App {
             Modal::HostSshdConsent => false,
             // F402:在 `DISMISS_EXEMPT` 里,问不到;没有草稿,如实答不脏。
             Modal::WinLinkConfirm => false,
+            // F390:同上,在 `DISMISS_EXEMPT` 里,没有草稿。
+            Modal::AdbAsk => false,
             // 分组管理器唯一的草稿就是那个「新建分组」输入框。
             Modal::GroupManager => !self.ui.group_name_buf.trim().is_empty(),
             Modal::TabProps => self.ui.tab_props.as_ref().is_some_and(|d| {
@@ -5757,6 +5936,7 @@ impl App {
             Modal::TunnelPopup => self.ui.tunnel_popup = None,
             Modal::HostSshdConsent
             | Modal::WinLinkConfirm
+            | Modal::AdbAsk
             | Modal::Unlock
             | Modal::HostKey
             | Modal::Editor
@@ -9907,6 +10087,64 @@ impl App {
         }
     }
 
+    /// F390:队列变动后统一收口:换了队首就收起展开态,并重绘一次(弹窗静止,只在变动时画,T3)。
+    fn adb_ask_changed(&mut self, f: impl FnOnce(&mut crate::adb_ask::AskQueue)) {
+        let before = self.ui.adb_ask.front().map(|p| p.id);
+        f(&mut self.ui.adb_ask);
+        self.ui.adb_ask.sync_front(std::time::Instant::now());
+        if self.ui.adb_ask.front().map(|p| p.id) != before {
+            self.ui.adb_ask_expanded = false;
+        }
+        self.request_ui_redraw();
+    }
+
+    /// F390:收到一条询问。节点名 = 隧道所属会话的显示名(隐藏隧道不在库里,
+    /// 解析不到时写「(手机通道)」)。入队且窗口没焦点时闪任务栏。
+    fn on_adb_ask(
+        &mut self,
+        id: crate::adb_ask::AskId,
+        tunnel: mullion_store::TunnelId,
+        rule: &'static mullion_adb::Rule,
+        summary: String,
+        reply: tokio::sync::oneshot::Sender<mullion_adb::Verdict>,
+    ) {
+        // 在途旧消息:隧道已停/已删/重连中,回应早已没人等(丢掉 reply = 拒绝)。
+        if !crate::adb_ask::tunnel_accepts_asks(self.tunnels.state(tunnel)) {
+            log::debug!("手机通道询问被忽略(隧道 {tunnel:?} 不在运行)");
+            return;
+        }
+        let node = self
+            .store
+            .as_ref()
+            .and_then(|s| {
+                let sid = s.tunnels().iter().find(|t| t.id == tunnel)?.session_id;
+                s.list().iter().find(|r| r.id == sid)
+            })
+            .map_or_else(|| "(手机通道)".to_string(), |r| r.identity.name.clone());
+        log::info!(
+            "手机通道询问:隧道 {tunnel:?} 节点 {node} 规则 {} 请求 {}",
+            rule.id,
+            crate::adb_ask::loggable(&summary)
+        );
+        let mut queued = false;
+        self.adb_ask_changed(|q| {
+            queued = q.push(crate::adb_ask::Pending {
+                id,
+                tunnel,
+                node,
+                rule,
+                summary,
+                reply,
+            });
+        });
+        if queued && !self.window_focused {
+            if let Some(a) = &self.active {
+                a.window
+                    .request_user_attention(Some(UserAttentionType::Informational));
+            }
+        }
+    }
+
     fn request_ui_redraw(&mut self) {
         mark_ui_dirty!(self.ui_dirty);
         if let Some(a) = &self.active {
@@ -13868,6 +14106,8 @@ impl App {
     /// 联动 sshd 的隧道交给收尾任务:等监管任务真正结束(本机侧 socket 已断)
     /// 之后才发 `HostSshdRelease` —— 顺序反过来的话,停了 sshd 已有会话照样在跑(实测 E2)。
     fn stop_tunnel(&mut self, id: mullion_store::TunnelId) {
+        // F389:停止/删除都经这里(状态事件在 `tunnels.stop` 摘掉之后会被当旧消息丢弃)。
+        self.adb_ask_changed(|q| q.forget_tunnel(id));
         if let Some(r) = self.tunnels.stop(id) {
             self.retire(r);
         }
@@ -14392,6 +14632,8 @@ impl App {
     ) -> Result<(), String> {
         use mullion_store::TunnelKind;
         let id = rec.id;
+        // 新一轮运行:上一轮遗留的询问与「同类都允许」不得带过来(TunnelId 会复用)。
+        self.adb_ask_changed(|q| q.forget_tunnel(id));
         let store = self.store.as_ref().ok_or("库未打开")?;
         // 隧道**独占**自己的 SSH 连接(ADR-010),所以这里跟点「连接」走的是
         // 同一个 `ssh_config_for` —— 代理、跳板链一并解析,悬垂引用直接报错。
@@ -14426,6 +14668,78 @@ impl App {
                 Ok(listener) => mullion_ssh::tunnel::Forward::Dynamic { listener },
                 Err(e) => return Err(e.to_string()),
             },
+            // F389:远端回连不去连 TCP 目标,而是交给 adb 过滤器桥接(判据在 mullion-adb)。
+            // 节点侧恒绑回环,手机不暴露给网络。
+            TunnelKind::Adb => mullion_ssh::tunnel::Forward::Remote {
+                bind: mullion_ssh::tunnel::remote_bind_address(false),
+                port: rec.listen_port,
+                target: mullion_ssh::tunnel::RemoteTarget::Handoff({
+                    let proxy = self.proxy.clone();
+                    let seq = self.adb_ask_seq.clone();
+                    let faulty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    // 同时在桥接的连接数上限:超了就丢掉 duplex(关通道)。
+                    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_ADB_BRIDGES));
+                    Arc::new(move |stream| {
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            log::debug!("手机通道并发连接已达上限,丢弃入站连接:隧道 {id:?}");
+                            drop(stream);
+                            return Box::pin(async {});
+                        };
+                        // 每条入站连接一个 id:该连接的 ask 与 withdraw 共用(同一时刻至多一条在询问)。
+                        let ask_id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let ask_proxy = proxy.clone();
+                        let withdraw_proxy = proxy.clone();
+                        let server_proxy = proxy.clone();
+                        let faulty = faulty.clone();
+                        let hooks = crate::adb_bridge::Hooks {
+                            ask: Arc::new(move |rule, summary| {
+                                let (reply, rx) = tokio::sync::oneshot::channel();
+                                let _ = ask_proxy.send_event(UserEvent::AdbAsk {
+                                    id: ask_id,
+                                    tunnel: id,
+                                    rule,
+                                    summary,
+                                    reply,
+                                });
+                                rx
+                            }),
+                            withdraw: Arc::new(move || {
+                                let _ = withdraw_proxy
+                                    .send_event(UserEvent::AdbAskWithdraw { id: ask_id });
+                            }),
+                            on_denied: Arc::new(move |rule, summary| {
+                                log::info!(
+                                    "手机通道拒绝:隧道 {id:?} 规则 {} 请求 {}",
+                                    rule.id,
+                                    crate::adb_ask::loggable(summary)
+                                );
+                            }),
+                            // 只有「连不上」逐次发(App 侧 `set` 自带去重;重连会清掉它,
+                            // 闩锁若压住就再也不报);「又连上了」只在跃迁时发。
+                            on_server: Arc::new(move |fault| {
+                                use std::sync::atomic::Ordering;
+                                let now = fault.is_some();
+                                let was = faulty.swap(now, Ordering::SeqCst);
+                                if now || was {
+                                    let _ = server_proxy
+                                        .send_event(UserEvent::TunnelTarget { id, fault });
+                                }
+                            }),
+                        };
+                        Box::pin(async move {
+                            let _permit = permit;
+                            crate::adb_bridge::bridge(
+                                stream,
+                                crate::adb_host::SERVER,
+                                hooks,
+                                crate::adb_bridge::ASK_TIMEOUT,
+                            )
+                            .await
+                        })
+                    })
+                }),
+                on_target: Arc::new(|_| {}),
+            },
             TunnelKind::Remote {
                 target_host,
                 target_port,
@@ -14434,7 +14748,7 @@ impl App {
             } => mullion_ssh::tunnel::Forward::Remote {
                 bind: mullion_ssh::tunnel::remote_bind_address(expose),
                 port: rec.listen_port,
-                target: (target_host, target_port),
+                target: mullion_ssh::tunnel::RemoteTarget::Tcp(target_host, target_port),
                 on_target: {
                     let proxy = self.proxy.clone();
                     Arc::new(move |fault| {
@@ -14719,6 +15033,15 @@ impl App {
         id: mullion_store::TunnelId,
         state: mullion_ssh::tunnel::TunnelState,
     ) {
+        // F389:掉线重连/失败/停止时,该隧道的询问与「同类都允许」作废。放在旧消息早退之前。
+        if matches!(
+            state,
+            mullion_ssh::tunnel::TunnelState::Reconnecting { .. }
+                | mullion_ssh::tunnel::TunnelState::Failed(_)
+                | mullion_ssh::tunnel::TunnelState::Stopped
+        ) {
+            self.adb_ask_changed(|q| q.forget_tunnel(id));
+        }
         let Some(prev) = self.tunnels.set_state(id, state.clone()) else {
             // 已经被停掉/删掉了,这是一条在途旧消息。
             return;
@@ -15403,6 +15726,19 @@ impl ApplicationHandler<UserEvent> for App {
                 self.accept_automation_done(generation, pane, outcome);
             }
             UserEvent::TunnelState { id, state } => self.accept_tunnel_state(id, state),
+            UserEvent::AdbAsk {
+                id,
+                tunnel,
+                rule,
+                summary,
+                reply,
+            } => self.on_adb_ask(id, tunnel, rule, summary, reply),
+            UserEvent::AdbServerReady { sid, result } => self.on_adb_server_ready(sid, result),
+            UserEvent::AdbDevices(r) => self.accept_adb_devices(r),
+            UserEvent::AdbAskWithdraw { id } => {
+                log::info!("手机通道询问撤回(超时或已拒绝):{id}");
+                self.adb_ask_changed(|q| q.withdraw(id));
+            }
             UserEvent::HostSshdRelease { token } => self.on_host_sshd_release(token),
             UserEvent::WinOpen { node, run, ev } => self.on_win_open_event(node, run, ev),
             UserEvent::TunnelTarget { id, fault } => {
@@ -16931,6 +17267,35 @@ impl ApplicationHandler<UserEvent> for App {
                                                         win_node.is_some(),
                                                         win_phase,
                                                     ),
+                                                    // F391/F403:手机图标。会话 id 取法同 `ports`。
+                                                    phone: {
+                                                        let sid =
+                                                            win_host.and_then(|h| h.session_id);
+                                                        let tunnel = sid
+                                                            .and_then(|sid| {
+                                                                crate::phone_link::adb_record_of(
+                                                                    tunnel_records,
+                                                                    sid,
+                                                                )
+                                                            })
+                                                            .and_then(|r| {
+                                                                tunnel_snap
+                                                                    .iter()
+                                                                    .find(|(id, _)| *id == r.id)
+                                                                    .map(|(_, st)| st)
+                                                            });
+                                                        crate::phone_link::menu_state(
+                                                            ws.is_drawer(g.id),
+                                                            ws.pane(g.id)
+                                                                .is_some_and(pane_is_connected),
+                                                            sid.is_some(),
+                                                            sid.is_some_and(|s| {
+                                                                self.adb_starting.contains(&s)
+                                                            }),
+                                                            tunnel,
+                                                            self.adb_device.as_ref(),
+                                                        )
+                                                    },
                                                 }
                                             })
                                             .collect()
@@ -17363,6 +17728,22 @@ impl ApplicationHandler<UserEvent> for App {
                                                 );
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            // F391/F403:标题条手机图标。会话 id 取法同 `ports`。
+                            if let Some((pane, pick)) = actions.phone_pane {
+                                let sid = active_ws_of(&self.tabs).and_then(|ws| {
+                                    ws.pane(pane)
+                                        .filter(|p| !p.host_pending)
+                                        .and_then(|p| ws.hosts.get(p.host_ix))
+                                        .and_then(|h| h.session_id)
+                                });
+                                if let Some(sid) = sid {
+                                    use crate::ui::pane_title::PhonePick;
+                                    match pick {
+                                        PhonePick::Start => self.begin_phone_open(sid),
+                                        PhonePick::Stop => self.phone_stop(sid),
                                     }
                                 }
                             }
@@ -18004,6 +18385,21 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 }
+                // F390:手机通道询问框的回答。Esc/点遮罩 = 拒绝(弹窗侧已折成 Deny);
+                // 拒绝 info,放行 debug(放行是常态,不灌日志)。
+                if let Some((ask_id, c)) = self.ui.adb_ask_reply.take() {
+                    if let Some(p) = self.ui.adb_ask.front().filter(|p| p.id == ask_id) {
+                        let (tunnel, rule) = (p.tunnel, p.rule.id);
+                        if c == crate::adb_ask::Choice::Deny {
+                            log::info!("手机通道询问被拒绝:隧道 {tunnel:?} 规则 {rule}");
+                        } else {
+                            log::debug!("手机通道询问被放行({c:?}):隧道 {tunnel:?} 规则 {rule}");
+                        }
+                    }
+                    self.adb_ask_changed(|q| {
+                        q.answer(ask_id, c, std::time::Instant::now());
+                    });
+                }
                 // F402-C3:Windows 连接确认框的结果。确认 = 记下本机已确认,再**回到漏斗**
                 // `begin_win_open`(确认路径与已确认路径同一条,`start_win_open` 因此只有
                 // 一个调用点);取消(含 Esc/点遮罩)= 什么都不开。
@@ -18464,6 +18860,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.tick_heartbeat();
         // F338:别的实例的隧道状态。
         self.tick_tunnel_others();
+        // F391:有手机隧道在跑时才查设备;到点唤醒由 `adb_poll_wake` 排进 `next_timer_wake`。
+        self.tick_adb_poll();
         // F368:库打开后的隧道自动拉起。
         self.pump_tunnel_autostart();
         // F372:侧栏 SFTP 与栏头(归属 pane 的节点)对账。两个整数比一比。
@@ -19978,6 +20376,11 @@ fn user_event_marks_dirty(e: &UserEvent) -> bool {
         // 置真会让那个 `if self.ui_dirty` 恒成立 —— 编译过、测试过、语义
         // 静默变成「每次 tick 都重绘」。它的分支自成闭环,不需要这里帮忙。
         EditTick { .. } => false,
+        // ——— 豁免之三:结果没变就不该有帧 ———
+        //
+        // 设备轮询每 15 秒(隧道页开着 2 秒)一条;绝大多数时候结果与上次相同,
+        // 无条件标脏 = 白烧一帧。`accept_adb_devices` 只在结果变了才自己重绘。
+        AdbDevices(_) => false,
         // ——— 其余一律标脏 ———
         ConnectOk { .. }
         | ConnectErr(..)
@@ -20001,6 +20404,11 @@ fn user_event_marks_dirty(e: &UserEvent) -> bool {
         | AutomationDone(_, _, _)
         | TunnelState { .. }
         | TunnelTarget { .. }
+        // F390:询问/撤回都是离散事件(每条请求至多一次),标脏让弹窗出现/消失。
+        | AdbAsk { .. }
+        | AdbAskWithdraw { .. }
+        // F391:点图标的开启结果,离散事件。
+        | AdbServerReady { .. }
         | HostSshdRelease { .. }
         | WinOpen { .. }
         | SftpOpened { .. }
@@ -20542,6 +20950,7 @@ fn has_real_action(a: &crate::ui::UiActions) -> bool {
         || a.pick_project_pane.is_some()
         || a.refresh_node_pane.is_some()
         || a.win_menu_pane.is_some()
+        || a.phone_pane.is_some()
         || a.win_link_card_copy
         || a.swap_panes.is_some()
         || a.history.is_some()
@@ -21138,6 +21547,52 @@ mod tests {
         );
         assert!(branch.contains("return;"), "静默停之后还会往下播 toast");
         assert!(!branch.contains("set_toast"), "静默停分支出声了");
+    }
+
+    /// F389:手机隧道的接线。Adb 臂 = 远端恒绑回环 + 回连交给 adb 桥接(连本机 5037);
+    /// 询问作废挂在两处:状态事件(重连/失败/停止,且在旧消息早退之前)与 `stop_tunnel`
+    /// (停止/删除的唯一漏斗,摘掉之后 Stopped 事件会被当旧消息丢弃)。
+    ///
+    /// 自证会变红:删掉 Adb 臂里的 `RemoteTarget::Handoff(`、`remote_bind_address(false)` 或
+    /// `adb_host::SERVER`;删掉任一处 `forget_tunnel(`;或把状态事件那处挪到 `set_state` 之后。
+    #[test]
+    fn the_adb_tunnel_hands_inbound_streams_to_the_bridge_and_forgets_asks_on_every_exit() {
+        let src = strip_comments(prod_src());
+        let st = body_of(&src, "fn start_tunnel_with(");
+        let arm = &st[st.find("TunnelKind::Adb =>").expect("没有 Adb 臂")..];
+        let arm = &arm[..arm.find("TunnelKind::Remote").unwrap_or(arm.len())];
+        for needle in [
+            "RemoteTarget::Handoff(",
+            "remote_bind_address(false)",
+            "adb_host::SERVER",
+            "adb_bridge::bridge(",
+        ] {
+            assert!(arm.contains(needle), "Adb 臂缺少「{needle}」");
+        }
+        let acc = body_of(&src, "fn accept_tunnel_state(");
+        let forget = acc.find("forget_tunnel(").expect("状态事件没作废询问");
+        let set = acc.find("self.tunnels.set_state(").expect("锚点变了");
+        assert!(forget < set, "作废挂在旧消息早退之后,删除后的事件到不了");
+        assert!(
+            body_of(&src, "fn stop_tunnel(").contains("forget_tunnel("),
+            "stop_tunnel 没作废询问 —— 手动停止/删除后弹窗还挂着"
+        );
+    }
+
+    /// F390 安全复核:新一轮启动先作废旧询问(TunnelId 会复用);每条 Adb 隧道的并发桥接有信号量上限。
+    ///
+    /// 自证会变红:删掉 `start_tunnel_with` 里的 `forget_tunnel(`;删掉 Adb 臂里的 `try_acquire_owned(`。
+    #[test]
+    fn a_new_run_forgets_old_asks_and_the_adb_bridges_are_capped() {
+        let src = strip_comments(prod_src());
+        let st = body_of(&src, "fn start_tunnel_with(");
+        assert!(st.contains("forget_tunnel("), "启动没作废旧询问");
+        let arm = &st[st.find("TunnelKind::Adb =>").expect("没有 Adb 臂")..];
+        let arm = &arm[..arm.find("TunnelKind::Remote").unwrap_or(arm.len())];
+        assert!(arm.contains("Semaphore::new(MAX_ADB_BRIDGES)"));
+        assert!(arm.contains("try_acquire_owned("), "桥接并发没上限");
+        let on = body_of(&src, "fn on_adb_ask(");
+        assert!(on.contains("tunnel_accepts_asks("), "幽灵询问没挡");
     }
 
     /// F368:自动路径首连只信已知主机、不出「隧道启动中…」;泵不走 `set_error`、
@@ -23998,6 +24453,10 @@ mod tests {
                     Modal::ALL.contains(&Modal::WinLinkConfirm),
                     "WinLinkConfirm 没登记进 Modal::ALL(T8/F402)"
                 ),
+                Modal::AdbAsk => assert!(
+                    Modal::ALL.contains(&Modal::AdbAsk),
+                    "AdbAsk 没登记进 Modal::ALL(T8/F390)"
+                ),
                 Modal::Settings => assert!(
                     Modal::ALL.contains(&Modal::Settings),
                     "Settings 没登记进 Modal::ALL(T8)"
@@ -24108,6 +24567,7 @@ mod tests {
             Modal::TunnelPopup,
             Modal::HostSshdConsent,
             Modal::WinLinkConfirm,
+            Modal::AdbAsk,
         ] {
             check(m);
         }
@@ -24246,6 +24706,7 @@ mod tests {
                 // 豁免的十类不参与「点外面即关」,也就不需要排序。
                 Modal::HostSshdConsent
                 | Modal::WinLinkConfirm
+                | Modal::AdbAsk
                 | Modal::Unlock
                 | Modal::HostKey
                 | Modal::Editor
@@ -24301,6 +24762,7 @@ mod tests {
         let want = [
             Modal::HostSshdConsent,
             Modal::WinLinkConfirm,
+            Modal::AdbAsk,
             Modal::Unlock,
             Modal::HostKey,
             Modal::Editor,
@@ -26437,6 +26899,84 @@ mod tests {
         assert!(
             body.contains("a.win_menu_pane"),
             "标题条右键菜单的点击会在 discard 趟被静默吃掉"
+        );
+    }
+
+    /// **接线守护 / F391**:标题条手机图标的点击必须登记进 `has_real_action`
+    /// (列举式门控:漏了 = egui discard 趟静默吃掉点击)。
+    ///
+    /// 自证会变红:删 `|| a.phone_pane.is_some()`。
+    #[test]
+    fn the_title_bar_phone_icon_click_is_a_real_action() {
+        let body = body_of(prod_src(), "fn has_real_action(");
+        assert!(
+            body.contains("a.phone_pane"),
+            "手机图标的点击会在 discard 趟被静默吃掉"
+        );
+    }
+
+    /// **接线守护 / F391**:开启 = 先 `ensure_server`(异步)、收到 Ok 才 `start_tunnel`,
+    /// 不许在点击处直接起隧道(server 没跑时 adb 请求全部白转);失败走 `set_error`。
+    ///
+    /// 自证会变红:在 `begin_phone_open` 里直接调 `self.start_tunnel(`;或删掉
+    /// `on_adb_server_ready` 里的 `set_error(e)`;或让 `begin_phone_open` 不调 `ensure_server`。
+    #[test]
+    fn phone_start_ensures_the_adb_server_before_it_starts_the_tunnel() {
+        let src = strip_comments(prod_src());
+        let begin = body_of(&src, "fn begin_phone_open(");
+        assert!(
+            begin.contains("crate::adb_host::ensure_server()"),
+            "没确保 adb server"
+        );
+        assert!(
+            !begin.contains("start_tunnel"),
+            "点击处直接起了隧道,绕过 ensure_server"
+        );
+        assert!(begin.contains("UserEvent::AdbServerReady"));
+        let ready = body_of(&src, "fn on_adb_server_ready(");
+        let err = ready
+            .find("self.ui.set_error(e)")
+            .expect("ensure_server 失败没报错");
+        let start = ready
+            .find("self.start_tunnel(")
+            .expect("收到 Ok 后没起隧道");
+        assert!(err < start, "报错分支必须先于起隧道(Err 时 return)");
+        assert!(
+            ready.contains("self.adb_starting.remove(&sid)"),
+            "没丢弃被取消的迟到结果"
+        );
+    }
+
+    /// **接线守护 / F391 + T3/T7**:设备轮询只在有手机隧道运行时发;间隔取 F338 同一个
+    /// `others_poll_interval`;唤醒汇进 `next_timer_wake`;在途或无隧道时不排唤醒。
+    ///
+    /// 自证会变红:删 `tick_adb_poll` 开头的 `adb_tunnel_running` 早退;或把
+    /// `adb_poll_wake` 里的 `adb_poll_inflight` 判断删掉(在途时也排唤醒);
+    /// 或从 `next_timer_wake` 摘掉 `self.adb_poll_wake()`;或 `about_to_wait` 不调 `tick_adb_poll`。
+    #[test]
+    fn the_device_poll_runs_only_with_a_phone_tunnel_and_is_scheduled_not_spun() {
+        let src = strip_comments(prod_src());
+        let tick = body_of(&src, "fn tick_adb_poll(");
+        let guard = tick
+            .find("!self.adb_tunnel_running()")
+            .expect("没有隧道早退");
+        let spawn = tick.find("adb_host::query(").expect("没发查询");
+        assert!(guard < spawn, "查询发在了「有手机隧道」判断之前");
+        assert!(
+            tick.contains("others_poll_interval("),
+            "间隔没复用 F338 的口径"
+        );
+        assert!(tick.contains("self.adb_poll_inflight = true"));
+        let wake = body_of(&src, "fn adb_poll_wake(");
+        assert!(wake.contains("self.adb_poll_inflight"));
+        assert!(wake.contains("!self.adb_tunnel_running()"));
+        assert!(body_of(&src, "fn next_timer_wake(").contains("self.adb_poll_wake()"));
+        assert!(body_of(&src, "fn about_to_wait(").contains("self.tick_adb_poll();"));
+        // 查询只有这一处发起
+        assert_eq!(
+            src.matches("adb_host::query(").count(),
+            1,
+            "出现了第二处设备查询"
         );
     }
 
@@ -29050,6 +29590,32 @@ mod tests {
         assert!(
             DISMISS_EXEMPT.contains(&Modal::WinLinkConfirm),
             "没进 DISMISS_EXEMPT"
+        );
+    }
+
+    /// F390/T8:手机通道询问框开着时键盘归 egui,不漏给远端 shell;
+    /// 登记进 `Modal::ALL` 与 `DISMISS_EXEMPT`;回答经 `queue.answer` 施加。
+    ///
+    /// 自证会变红:删掉 `modal_open` 里 `AdbAsk` 那一臂;把 `answer(` 那行删掉;回答不带 ask_id。
+    #[test]
+    fn the_adb_ask_is_a_modal_registered_and_its_reply_is_applied() {
+        let src = strip_comments(prod_src());
+        assert!(
+            body_of(&src, "fn modal_open(")
+                .contains("Modal::AdbAsk => !self.ui.adb_ask.is_empty()"),
+            "手机询问框没算进模态:按键会漏给远端 shell(T8)"
+        );
+        assert!(Modal::ALL.contains(&Modal::AdbAsk), "没进 Modal::ALL");
+        assert!(
+            DISMISS_EXEMPT.contains(&Modal::AdbAsk),
+            "没进 DISMISS_EXEMPT"
+        );
+        let at = src
+            .find("if let Some((ask_id, c)) = self.ui.adb_ask_reply.take() {")
+            .expect("询问框的回答没人收");
+        assert!(
+            src[at..].contains("q.answer(ask_id, c,"),
+            "回答没施加到队列:桥接任务会一直等到超时"
         );
     }
 

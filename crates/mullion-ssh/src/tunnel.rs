@@ -248,7 +248,7 @@ impl TargetLatch {
 async fn serve_remote(
     rx: &mut tokio::sync::mpsc::Receiver<crate::session::ForwardedTcpip>,
     conn: &Arc<SshConnection>,
-    target: &(String, u16),
+    target: &RemoteTarget,
     on_target: &TargetSink,
 ) -> ConnectError {
     // 每次(重)连一条新的:重连之后的第一次失败要重新报。
@@ -271,35 +271,69 @@ async fn serve_remote(
         // CHANNEL_CLOSE —— 下面那条「连不上就 drop」的路径靠的就是它,
         // 别改成手工搬运(ADR-009 不变量 3)。
         let stream = f.channel.into_stream();
-        let target = target.clone();
         let keepalive = conn.clone();
-        let (latch, on_target) = (latch.clone(), on_target.clone());
-        pumps.spawn(async move {
-            match tokio::net::TcpStream::connect((target.0.as_str(), target.1)).await {
-                Ok(sock) => {
-                    if let Some(report) = latch.observe(None) {
-                        on_target(report);
-                    }
-                    let _ = pump_bidirectional(sock, stream).await;
-                }
-                // 本机连不上目标(服务没起、端口写错)= **这一次回连**的事。
-                // 关掉它继续等下一个,不判整条隧道死 —— 远端还在侦听,
-                // 用户把本机服务起起来之后下一次回连就通了。
-                // 但必须报出来:不报的话隧道行一直写「运行中」,远端只看到
-                // 连接被原地关掉。
-                Err(e) => {
-                    let why = format!("本机目标 {}:{} 连不上:{e}", target.0, target.1);
-                    log::warn!("远程转发的回连被丢弃:{why}");
-                    if let Some(report) = latch.observe(Some(why)) {
-                        on_target(report);
-                    }
-                    drop(stream);
-                }
+        match target {
+            // F389:交给调用方。不碰 `latch`/`on_target`:本机目标的可达性由调用方自己的通道报。
+            RemoteTarget::Handoff(h) => {
+                let fut = h(Box::new(stream));
+                pumps.spawn(async move {
+                    fut.await;
+                    drop(keepalive);
+                });
             }
-            drop(keepalive);
-        });
+            RemoteTarget::Tcp(host, port) => {
+                let target = (host.clone(), *port);
+                let (latch, on_target) = (latch.clone(), on_target.clone());
+                pumps.spawn(async move {
+                    match tokio::net::TcpStream::connect((target.0.as_str(), target.1)).await {
+                        Ok(sock) => {
+                            if let Some(report) = latch.observe(None) {
+                                on_target(report);
+                            }
+                            let _ = pump_bidirectional(sock, stream).await;
+                        }
+                        // 本机连不上目标(服务没起、端口写错)= **这一次回连**的事。
+                        // 关掉它继续等下一个,不判整条隧道死 —— 远端还在侦听,
+                        // 用户把本机服务起起来之后下一次回连就通了。
+                        // 但必须报出来:不报的话隧道行一直写「运行中」,远端只看到
+                        // 连接被原地关掉。
+                        Err(e) => {
+                            let why = format!("本机目标 {}:{} 连不上:{e}", target.0, target.1);
+                            log::warn!("远程转发的回连被丢弃:{why}");
+                            if let Some(report) = latch.observe(Some(why)) {
+                                on_target(report);
+                            }
+                            drop(stream);
+                        }
+                    }
+                    drop(keepalive);
+                });
+            }
+        }
     }
     ConnectError::Io("SSH 连接已断开".to_string())
+}
+
+/// 交给调用方的双向字节流。`mullion-ssh` 只认字节流(ADR-014):调用方拿它做什么
+/// (例如 adb 过滤)这里不知道。**Drop 即关 channel**(底层是 `ChannelCloseOnDrop`)。
+pub type Duplex = Box<dyn DuplexIo>;
+
+/// `AsyncRead + AsyncWrite` 的对象安全合并。
+pub trait DuplexIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> DuplexIo for T {}
+
+/// 每条回连调一次,返回的 future 跑在隧道自己的 JoinSet 里:隧道停止/断线时随之 abort,
+/// 本机侧立即释放(同 F401 对 TCP 目标的保证)。
+pub type Handoff = Arc<
+    dyn Fn(Duplex) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+/// `-R` 回连去哪。
+pub enum RemoteTarget {
+    /// 本机去连 `host:port`,对搬字节(既有行为)。
+    Tcp(String, u16),
+    /// 交给调用方(F389)。
+    Handoff(Handoff),
 }
 
 /// `-R` 的本机目标连不连得上。`Some(原因)` = 刚才那次回连没连上本机目标,
@@ -318,7 +352,7 @@ pub enum Forward {
         listener: TcpListener,
         target: (String, u16),
     },
-    /// `-R`:请求远端在 `bind:port` 上侦听,回连由**本机**去连 `target`。
+    /// `-R`:请求远端在 `bind:port` 上侦听,回连按 `target` 处理(本机去连 TCP 目标,或交给调用方)。
     ///
     /// 没有本机 listener —— 这类隧道占的是**远端**的端口,所以 S1
     /// 「先占端口再建链」在这里无从谈起,端口冲突只能等远端拒绝
@@ -326,7 +360,7 @@ pub enum Forward {
     Remote {
         bind: &'static str,
         port: u16,
-        target: (String, u16),
+        target: RemoteTarget,
         /// 本机目标连不连得上的旁路上报,见 [`TargetSink`]。
         on_target: TargetSink,
     },

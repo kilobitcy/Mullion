@@ -266,6 +266,9 @@ pub struct AppearancePrefs {
 /// 再写回,**用户起的名字静默消失**。判据仍是下面那句「丢了能不能自己长
 /// 回来」—— 名字是用户的决定,不会自愈。
 ///
+/// v15 = v14 + `TunnelKind::Adb`(F389):旧客户端读到未知的 `kind` 会整份解析失败 ——
+/// 升号让它报「版本过新」而不是「文件损坏」;同样没有迁移代码。
+///
 /// v14 = v13 + `[[project]].memos`:项目可挂多条备忘(F340)。
 ///
 /// 同样**没有一行迁移转换代码**(旧文件没这个键 → `serde(default)` 补空表)。
@@ -277,7 +280,7 @@ pub struct AppearancePrefs {
 /// **用户的决定**,丢了不会自愈,而是被系统悄悄推翻。判据是「丢了能不能自己长
 /// 回来」,不是「字段形状像不像」——下次再加姿态相似的字段,先问这句,别照抄
 /// `last_accessed_at` 不升号。
-pub const CURRENT_SCHEMA: u32 = 14;
+pub const CURRENT_SCHEMA: u32 = 15;
 
 fn schema_v1() -> u32 {
     1

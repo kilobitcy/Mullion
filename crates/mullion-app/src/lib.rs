@@ -4,6 +4,9 @@
 //! (T2/T3/T4);winit/wgpu/glyphon 的真实渲染在 bin(`main.rs`)占位,
 //! 无法在无头容器自动验证,需人工确认。
 
+pub mod adb_ask;
+pub mod adb_bridge;
+pub mod adb_host;
 pub mod app;
 pub mod automation;
 pub mod bands;
@@ -31,6 +34,7 @@ pub mod logx;
 pub mod node_stats;
 pub mod pane;
 pub mod paste_files;
+pub mod phone_link;
 pub mod profile;
 pub mod project;
 pub mod reconnect;

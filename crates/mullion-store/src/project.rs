@@ -531,7 +531,7 @@ mod tests {
     /// 图标 / 归档判断 / 隧道名字静默消失**。拒绝比装作能用好。
     #[test]
     fn the_schema_version_is_bumped_so_old_clients_refuse_instead_of_dropping_projects() {
-        assert_eq!(crate::model::CURRENT_SCHEMA, 14);
+        assert_eq!(crate::model::CURRENT_SCHEMA, 15);
     }
 
     /// F340:备忘要能原样往返;没有备忘时不写出 `memos` 键(老文件与新文件

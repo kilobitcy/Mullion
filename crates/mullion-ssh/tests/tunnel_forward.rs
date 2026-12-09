@@ -17,7 +17,7 @@ use std::time::Duration;
 use mullion_ssh::config::{AuthMethod, SshConfig};
 use mullion_ssh::known_hosts::{Fingerprint, HostKeyDecision, HostKeyFuture, HostKeyPolicy};
 use mullion_ssh::tunnel::{
-    spawn_tunnel, spawn_tunnel_with, Forward, TunnelDial, TunnelOpts, TunnelState,
+    spawn_tunnel, spawn_tunnel_with, Forward, RemoteTarget, TunnelDial, TunnelOpts, TunnelState,
 };
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::Channel;
@@ -341,7 +341,7 @@ async fn remote_forward_pipes_a_server_initiated_connection_to_the_local_target(
         Forward::Remote {
             bind: "127.0.0.1",
             port: 18080,
-            target: ("127.0.0.1".into(), echo.port()),
+            target: RemoteTarget::Tcp("127.0.0.1".into(), echo.port()),
             on_target: Arc::new(|_| {}),
         },
         dial_to(sshd),
@@ -365,6 +365,60 @@ async fn remote_forward_pipes_a_server_initiated_connection_to_the_local_target(
             .iter()
             .any(|s| matches!(s, TunnelState::Running)),
         "转发通了却没上报 Running,状态栏会一直显示建链中"
+    );
+}
+
+/// F389:Handoff 目标 —— 回连的字节流原样交给调用方,不连任何本机 TCP 目标。
+/// 假 sshd 回连后写 `PING` 并读 4 字节存入 `echoed`;调用方读到 `PING` 后回 `PONG`。
+/// 两个方向都对上才算流真的交到了调用方手里。
+///
+/// 自证会变红:把 `serve_remote` 的 Handoff 分支改成 `drop(stream)` → 等不到 `PONG`。
+#[tokio::test]
+async fn remote_forward_hands_the_stream_to_the_caller_instead_of_dialing() {
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed.clone()).await;
+    let (seen, on_state) = sink();
+    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let r = received.clone();
+
+    let _handle = spawn_tunnel(
+        Forward::Remote {
+            bind: "127.0.0.1",
+            port: 18090,
+            target: RemoteTarget::Handoff(Arc::new(move |mut s| {
+                let r = r.clone();
+                Box::pin(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        *r.lock().unwrap() = buf.to_vec();
+                        let _ = s.write_all(b"PONG").await;
+                        let _ = s.flush().await;
+                    }
+                    // 保持流打开,等服务端读完(返回即 drop = 关 channel)
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                })
+            })),
+            on_target: Arc::new(|_| {}),
+        },
+        dial_to(sshd),
+        on_state,
+    );
+
+    let got = { || !echoed.lock().unwrap().is_empty() };
+    assert!(
+        wait_for(got).await,
+        "回连的字节流没有交到调用方,状态轨迹: {:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!(
+        &*received.lock().unwrap(),
+        b"PING",
+        "调用方应读到服务端写的字节"
+    );
+    assert_eq!(
+        &*echoed.lock().unwrap(),
+        b"PONG",
+        "服务端应读到调用方写的字节"
     );
 }
 
@@ -393,7 +447,7 @@ async fn remote_forward_reports_a_local_target_that_refuses_the_connection() {
         Forward::Remote {
             bind: "127.0.0.1",
             port: 18082,
-            target: ("127.0.0.1".into(), dead),
+            target: RemoteTarget::Tcp("127.0.0.1".into(), dead),
             on_target: Arc::new(move |fault| f.lock().unwrap().push(fault)),
         },
         dial_to(sshd),
@@ -439,7 +493,7 @@ async fn remote_forward_denied_by_the_server_gives_up_without_retrying() {
         Forward::Remote {
             bind: "127.0.0.1",
             port: 18081,
-            target: ("127.0.0.1".into(), 1),
+            target: RemoteTarget::Tcp("127.0.0.1".into(), 1),
             on_target: Arc::new(|_| {}),
         },
         dial_to(sshd),
@@ -597,7 +651,7 @@ async fn stopping_a_remote_forward_on_a_frozen_link_still_closes_the_local_side(
         Forward::Remote {
             bind: "127.0.0.1",
             port: 18081,
-            target: ("127.0.0.1".into(), target.port()),
+            target: RemoteTarget::Tcp("127.0.0.1".into(), target.port()),
             on_target: Arc::new(|_| {}),
         },
         dial_to(proxy),
@@ -646,7 +700,7 @@ async fn stop_and_wait_returns_within_its_limit_on_a_frozen_link() {
         Forward::Remote {
             bind: "127.0.0.1",
             port: 18082,
-            target: ("127.0.0.1".into(), echo.port()),
+            target: RemoteTarget::Tcp("127.0.0.1".into(), echo.port()),
             on_target: Arc::new(|_| {}),
         },
         dial_to(proxy),
@@ -680,7 +734,7 @@ fn remote_forward(port: u16, target_port: u16) -> Forward {
     Forward::Remote {
         bind: "127.0.0.1",
         port,
-        target: ("127.0.0.1".into(), target_port),
+        target: RemoteTarget::Tcp("127.0.0.1".into(), target_port),
         on_target: Arc::new(|_| {}),
     }
 }

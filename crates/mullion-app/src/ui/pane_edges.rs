@@ -241,6 +241,7 @@ mod tests {
             ports: None,
             attention: false,
             win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
         }
     }
 

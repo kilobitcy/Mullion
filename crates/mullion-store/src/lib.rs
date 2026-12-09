@@ -89,7 +89,7 @@ pub use secrets_file::Scheme;
 pub use settings::{LogLevel, Settings, CURRENT_SETTINGS_SCHEMA, MAX_FONT_PT, MIN_FONT_PT};
 pub use sftp::{Bookmark, SftpPrefs};
 pub use ssh_config::{parse as parse_ssh_config, HostEntry, ParsedConfig, SkipNote};
-pub use tunnel::{TunnelId, TunnelKind, TunnelRecord};
+pub use tunnel::{TunnelId, TunnelKind, TunnelRecord, ADB_NODE_PORT};
 pub use tunnel_presence::{
     publish as publish_tunnel_state, read_others as read_other_tunnels,
     remove_own as remove_tunnel_state, sweep as sweep_tunnel_state, OtherTunnel, RemoteTunnelState,
