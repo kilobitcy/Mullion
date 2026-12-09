@@ -101,13 +101,13 @@ Action = ToServer(bytes)        // 转给本机 adb server
 |---|---|---|
 | 拒绝 | `rm` | shell/exec 命令里任一词的 basename 是 `rm`(按空白与 `; & \| ( ) $( \`` 换行切词,去引号;含 `toybox rm`、`busybox rm`) |
 | 拒绝 | `kill-server` | `host:kill` |
-| 询问 | `interactive-shell` | 不带命令的 shell 请求;放行后该连接不再过滤 |
-| 询问 | `uninstall` | 卸载 App(`adb uninstall`、`pm uninstall`、`cmd package uninstall`) |
-| 询问 | `clear-data` | `pm clear` |
+| 询问 | `interactive-shell` | 不带命令的 shell 请求,或命令本身是 shell 解释器(`sh`/`su`/`bash`/`mksh`… 可经 toybox/busybox)且无 `-c`(stdin 喂命令同险);放行后该连接不再过滤 |
+| 询问 | `uninstall` | 卸载 App(`adb uninstall`、`pm uninstall`、`cmd package uninstall`、`abb_exec:package …uninstall`) |
+| 询问 | `clear-data` | `pm clear`(含 `abb_exec:package …` 形式) |
 | 询问 | `power` | `reboot:` 服务、命令 `reboot`、`svc power shutdown` |
-| 询问 | `wipe` | `wipe`、`recovery`、`MASTER_CLEAR`、`dd`、`mkfs*`、`find … -delete` |
-| 询问 | `transport-mode` | `tcpip:`、`usb:`、`root:`、`unroot:`、`remount:` |
-| 询问 | `port-forward` | `forward:`(含 `host-serial:…:forward`)、`reverse:` |
+| 询问 | `wipe` | `wipe`、`recovery`、`MASTER_CLEAR`、`dd`、`mkfs*`、`find … -delete`、`sideload:`/`sideload-host:`(用户已确认归此档,2026-12-09) |
+| 询问 | `transport-mode` | `tcpip:`、`usb:`、`root:`、`unroot:`、shell 命令 `remount` |
+| 询问 | `port-forward` | 建立转发:`forward:`(含 `host-serial:…:forward`)、`reverse:forward:`;删除转发(`killforward`)放行 |
 | 询问 | `backup` | `backup:`、`restore:` |
 | 放行 | — | 其余全部,含带命令的 shell/exec、`sync:`(push/pull)、install、logcat、`host:devices`、`host:version`、`host:features`、选设备 |
 
@@ -122,6 +122,18 @@ Action = ToServer(bytes)        // 转给本机 adb server
 `host:kill` 拒绝。两端内部版本号不同时,节点上的 `adb` 会报错不可用,但 Windows 的
 adb server 不会被杀。内部版本号 1.0.41 多年未变,实际很少遇到;遇到时让节点装同版本
 platform-tools,写进 F392 的说明。
+
+#### 2026-12-09 录制核实
+
+用 adb 37.0.1 录得真实字节后,与上文规则表的偏差(实现以此为准):
+
+1. `remount` 也按 shell 命令词判(录到的就是 `shell,v2,…,raw:remount`,不是 `remount:` 服务),归 `transport-mode`。
+2. `uninstall` / `clear-data` 也认 `abb_exec:package\0uninstall…`:`abb`/`abb_exec` 的参数按 `cmd <参数…>` 拼成命令行再走同一套词判定。
+3. `host:killforward` / `reverse:killforward`(删除转发)放行,只有建立转发才询问。
+4. `sideload:` / `sideload-host:`(在 recovery 下刷包)设计未列,归入 `wipe` 档询问。用户已确认(2026-12-09)。
+5. 另加:请求帧格式坏(长度不是 4 位十六进制或超过上限)回 `FAIL denied by Mullion: malformed request` 并关闭(失败即关,不透传)。
+6. 安全复核补(2026-12-09):带 `host-serial:`/`host-usb:`/`host-local:`/`host-transport-id:` 前缀的选设备帧同样按选设备处理(原先当普通 host 请求放行后整条透传,失败即开);询问挂起期间缓存超 1 MiB 按拒绝(`too much data while waiting for approval`);`pm`/`svc` 按 basename 认;`interactive-shell` 扩到「命令即解释器」。
+7. 已知未覆盖(规则表设计层面,暂不加):`disable-verity`/`enable-verity`、`setprop sys.powerctl`、`FACTORY_RESET` 广播。
 
 ### 测试
 

@@ -127,3 +127,36 @@ fn ffi_declares_cloud_without_default_features() {
         "mullion-ffi 对 mullion-cloud 显式开了 features:{dep:?}"
     );
 }
+
+/// ADR-014:mullion-adb 是纯逻辑叶子 —— 不依赖任何 workspace crate,不依赖 tokio。
+#[test]
+fn adb_depends_on_no_workspace_crate_and_no_tokio() {
+    let t = tree("mullion-adb");
+    // 防恒绿:解析得到它自己
+    assert!(
+        has(&t, "mullion-adb"),
+        "解析失效:树里找不到 mullion-adb\n{t}"
+    );
+    for l in t.lines() {
+        let name = l.split(' ').next().unwrap_or("");
+        assert!(
+            name == "mullion-adb" || !name.starts_with("mullion-"),
+            "mullion-adb 依赖了 {name}\n{t}"
+        );
+        assert_ne!(name, "tokio", "mullion-adb 依赖了 tokio\n{t}");
+    }
+}
+
+/// ADR-013/014:手机端永不做隧道,ffi 不依赖 adb 过滤器。
+#[test]
+fn ffi_never_depends_on_adb() {
+    let t = tree("mullion-ffi");
+    assert!(
+        has(&t, "mullion-term"),
+        "解析失效:ffi 树里找不到 mullion-term\n{t}"
+    );
+    assert!(
+        !has(&t, "mullion-adb"),
+        "mullion-ffi 依赖了 mullion-adb\n{t}"
+    );
+}

@@ -1,0 +1,1 @@
+000ehost:tport:any0049shell,v2,TERM=tmux-256color:cmd package 'uninstall' 'com.nonexistent.pkg'

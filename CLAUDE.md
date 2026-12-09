@@ -28,11 +28,12 @@ mullion-term     VT 仿真封装 + 输入编码。只依赖 alacritty_terminal /
 mullion-ssh      russh。不认识「pane」「窗口」这些概念，只认字节流。
 mullion-store    会话/凭据持久化。TOML + keyring 加密。零 UI、零 async、仅同步 IO。可纯单测。
 mullion-cloud    S3 兼容对象存储客户端。只认字节与键名,不认识 Pack/Session/UI。零 async。可纯单测。
+mullion-adb      adb 请求解析 + 规则判定(手机通道的过滤器)。零 UI、零 IO、零 async。不依赖任何 workspace crate。可纯单测。
 mullion-app      winit + wgpu + glyphon(终端自绘)+ egui(外壳:菜单/状态栏/会话弹窗)。组装端之一(桌面)。
 mullion-ffi      uniffi 导出给 Android(Kotlin)。组装端之二,与 app 平级;tokio 编排在这里,判据不在这里(判据在 store)。
 ```
 
-**依赖方向严格单向**：两个组装端 `app`、`ffi` 各自可依赖 `{core, term, ssh, store, cloud}`；**app 与 ffi 互不依赖**，其余互不依赖（守护:`mullion-ffi/tests/dependency_direction.rs`）。
+**依赖方向严格单向**：两个组装端 `app`、`ffi` 各自可依赖 `{core, term, ssh, store, cloud}`，`app` 另可依赖 `adb`(`ffi` 永不依赖,ADR-014)；**app 与 ffi 互不依赖**，其余互不依赖（守护:`mullion-ffi/tests/dependency_direction.rs`，含 `adb_depends_on_no_workspace_crate_and_no_tokio`、`ffi_never_depends_on_adb`）。
 
 这条约束的全部价值在于：**布局 bug 和键码 bug 能在没有窗口的情况下写测试复现**。
 这两类是本项目最费时间的 bug。任何「为了方便」把 UI 类型漏进 core/term 的改动，

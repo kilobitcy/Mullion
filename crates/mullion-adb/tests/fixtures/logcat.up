@@ -1,0 +1,1 @@
+000ehost:tport:any0051shell,v2,TERM=tmux-256color:export ANDROID_LOG_TAGS=''; exec logcat '-d' '-t' '3'
