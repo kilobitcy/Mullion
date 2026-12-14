@@ -25,7 +25,7 @@ impl Env {
             fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\necho \"CMD {name}\" >> \"$FAKE_LOG\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$FAKE_LOG\"; done\nexit 0\n"
+                    "#!/bin/sh\necho \"CMD {name}\" >> \"$FAKE_LOG\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$FAKE_LOG\"; done\ncat >> \"$FAKE_LOG.stdin\"\nexit 0\n"
                 ),
             )
             .unwrap();
@@ -250,15 +250,24 @@ fn usage_lists_get_put_and_config_resolution() {
     assert!(!s.contains("set -euo"), "usage 不得越过头注释: {s}");
 }
 
-/// 交给 Windows 默认 shell 的 `run` 命令里**不许有双引号**:pwsh 6/7 会吃掉 sshd 原样拼进
-/// `-c` 的裸双引号,整段脚本解析失败(Win10 装了 pwsh 的机器上的「自检失败」)。
+/// ssh 命令行只能是一句固定的、不含特殊字符的 `powershell ... -Command -`,脚本走 stdin:
+/// Win10 的 OpenSSH 默认 shell 是 cmd.exe,把整段 PowerShell 当命令行发过去会被 cmd 解析炸掉
+/// (「此时不应有 )))}catch{…」);pwsh 6/7 也会吃掉裸双引号。
 #[test]
-fn run_command_sent_to_windows_has_no_double_quotes() {
+fn windows_side_command_line_is_fixed_and_script_goes_over_stdin() {
     let e = Env::new();
     let o = e.run(&["run", "echo hi"], &[]);
     assert!(o.status.success(), "{o:?}");
     let a = e.argv();
     let cmd = a.last().expect("假 ssh 没被调用");
-    assert!(cmd.contains("[scriptblock]::Create"), "{cmd}");
-    assert!(!cmd.contains('"'), "命令里有双引号: {cmd}");
+    assert!(cmd.starts_with("powershell "), "{cmd}");
+    assert!(cmd.ends_with("-Command -"), "{cmd}");
+    for bad in ['"', ')', '}', '$', ';', '\''] {
+        assert!(!cmd.contains(bad), "命令行含 {bad:?}: {cmd}");
+    }
+    let stdin = fs::read_to_string(e.dir.path().join("fake.log.stdin")).unwrap_or_default();
+    assert!(
+        stdin.contains("[scriptblock]::Create"),
+        "脚本没走 stdin: {stdin}"
+    );
 }

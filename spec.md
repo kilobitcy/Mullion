@@ -329,7 +329,7 @@ Mullion 的赌注是：**这个交集市场没人做，而它正在快速变大*
 | F406 | **标题条分级降级 + 悬停全文**:条变窄时依次降级——状态段与端口缩写(`CPU/内存/磁盘`→`C/M/D`,`CDP:9222`→`CDP`)→ 标题去掉序号与目录名(留 `主机·项目`)→ 端口让位 → 状态段让位;前几档都保证整个标题不被省略号截断。只要降过级,悬停标题条(及其上的标题/状态格)弹出完整标题 + 完整状态段 + 完整端口;国家格等自带悬停的格子追加同一份全文 | P1 | 已实现(v0.1.162;v0.1.163 补:窄条上状态缩写优先于标题尾巴,不再整段消失;宽度估算改准;观感与悬停弹窗位置待人工验) |
 | F407 | **折行路径/URL 双击与 Alt+拖选**:Claude Code(Ink)硬切长 token 的位置常比终端右缘早几格,原判据要求「写满最后一列」认不出。放宽为「距右缘 ≤ 12 列(`EDGE_SLACK`)且续行第 0 列是路径字符」,断点落在 `/` 之后(多半是词边界)不放宽;双击选区取文本时去掉行间换行;Alt+拖选仅在行尾词像路径/URL 时才直接拼。F371/F375/F335 的扩展 | P1 | 已实现(v0.1.162;v0.1.163 补:续行允许 ≤ 2 格悬挂缩进(`CONT_INDENT`),双击选区取文本去掉换行与缩进;fixture 为单测合成网格,真实 tmux 客户端流待人工验) |
 | F408 | **密码框「眼睛」+ 设置显示内置字体名**:所有密码输入框(解锁/设置主密码与云端口令/导出导入包/会话管理器)右侧加自绘眼睛按钮,点击在遮住与明文间切换(状态仅内存、不落盘);设置「字体」下拉与「手填族名」占位显示内置默认的实际族名 | P2 | 已实现(v0.1.164;图标/宽度待人工目视) |
-| F409 | **Windows 隧道自检在中文 Windows + pwsh 上失败**:① 远端 stderr 为 GBK,`from_utf8_lossy` 变乱码 → 新增 `win_run::decode_remote`(UTF-8 优先,否则 GBK);② `win run` 发给 Windows 默认 shell 的命令含裸双引号,pwsh 6/7 会吃掉 → prelude/guard 改全单引号(守护 `run_command_sent_to_windows_has_no_double_quotes`) | P1 | 已实现(v0.1.164;②为推测根因,Win10+pwsh 实机待验) |
+| F409 | **Windows 隧道自检在中文 Windows + pwsh 上失败**:① 远端 stderr 为 GBK,`from_utf8_lossy` 变乱码 → 新增 `win_run::decode_remote`(UTF-8 优先,否则 GBK);② Win10 的 OpenSSH 默认 shell 是 cmd.exe,整段 PowerShell 当命令行发过去被 cmd 解析炸掉(「此时不应有 )))}catch{…」;pwsh 6/7 还会吃裸双引号)→ `win` 的 ssh 命令行改为固定的 `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -`,脚本走 stdin,与默认 shell 无关(守护 `windows_side_command_line_is_fixed_and_script_goes_over_stdin`) | P1 | 已实现(v0.1.165;v0.1.164 误判为 pwsh 吃引号,实机报错证明是 cmd.exe;Win10 实机待验) |
 
 **F82 修订**（2026-07-30，v0.1.12 实机验收后）：原定一条 48px 独立工具栏，承载
 「新建连接 / 分屏操作 / 布局预设 / SFTP 开关 / 设置」。取消那一栏——它为「更好找」
