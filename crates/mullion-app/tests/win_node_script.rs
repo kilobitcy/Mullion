@@ -249,3 +249,16 @@ fn usage_lists_get_put_and_config_resolution() {
     assert!(s.contains("win run"), "老条目不得丢: {s}");
     assert!(!s.contains("set -euo"), "usage 不得越过头注释: {s}");
 }
+
+/// 交给 Windows 默认 shell 的 `run` 命令里**不许有双引号**:pwsh 6/7 会吃掉 sshd 原样拼进
+/// `-c` 的裸双引号,整段脚本解析失败(Win10 装了 pwsh 的机器上的「自检失败」)。
+#[test]
+fn run_command_sent_to_windows_has_no_double_quotes() {
+    let e = Env::new();
+    let o = e.run(&["run", "echo hi"], &[]);
+    assert!(o.status.success(), "{o:?}");
+    let a = e.argv();
+    let cmd = a.last().expect("假 ssh 没被调用");
+    assert!(cmd.contains("[scriptblock]::Create"), "{cmd}");
+    assert!(!cmd.contains('"'), "命令里有双引号: {cmd}");
+}

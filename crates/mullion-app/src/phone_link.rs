@@ -50,7 +50,7 @@ pub fn menu_state(
                 PhoneMenu::Warn("设备未授权,请在手机上点允许".into())
             }
             Some(Ok(DeviceStatus::NoDevice)) => PhoneMenu::Warn("未检测到设备".into()),
-            Some(Err(_)) => PhoneMenu::Warn("本机 adb 未运行".into()),
+            Some(Err(e)) => PhoneMenu::Warn(e.clone()),
             None => PhoneMenu::Connecting,
         },
         _ => PhoneMenu::Idle,
@@ -79,6 +79,16 @@ pub fn pick_port(records: &[TunnelRecord], sid: SessionId) -> u16 {
     port
 }
 
+/// 手机连上后自动复制到剪贴板、并在右下角卡片里展示的提示文字。
+/// `port` = 该会话手机隧道的节点侧端口,`model` = adb 报的设备型号。
+pub fn claude_md_snippet(port: u16, model: &str) -> String {
+    format!(
+        "## 手机执行权(adb)\n\
+         本节点可通过 `ADB_SERVER_SOCKET=tcp:127.0.0.1:{port} adb` 控制用户的手机(型号 {model})。\
+         连接由 Mullion 临时建立,断开后即失效;失败时请告知用户重新连接,不要自行重试。\n"
+    )
+}
+
 /// 有没有手机隧道正在运行 —— 设备轮询只在这时才发(T3)。
 pub fn any_adb_running(
     records: &[TunnelRecord],
@@ -95,6 +105,17 @@ pub fn any_adb_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_snippet_names_the_tunnel_port_and_the_model() {
+        let s = claude_md_snippet(15038, "JAD-AL50");
+        assert!(
+            s.contains("`ADB_SERVER_SOCKET=tcp:127.0.0.1:15038 adb`"),
+            "{s}"
+        );
+        assert!(s.contains("型号 JAD-AL50"), "{s}");
+        assert!(!s.contains('@'), "不得含用户名@主机");
+    }
     use std::time::Duration;
 
     fn rec(id: u64, sid: u64, port: u16, kind: TunnelKind) -> TunnelRecord {
@@ -212,9 +233,9 @@ mod tests {
                     true,
                     false,
                     Some(&run),
-                    Some(&Err("x".to_string())),
+                    Some(&Err("本机 adb 响应超时".to_string())),
                 ),
-                Warn("本机 adb 未运行".into()),
+                Warn("本机 adb 响应超时".into()),
             ),
             (
                 "Running + 还没查到",

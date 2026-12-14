@@ -20,12 +20,14 @@ pub mod ico;
 pub mod icon;
 pub mod import_dialog;
 pub mod launcher;
+pub mod link_card;
 pub mod memo_popup;
 pub mod metrics;
 pub mod overwrite_alert;
 pub mod pack_dialog;
 pub mod pane_edges;
 pub mod pane_title;
+pub mod password_field;
 pub mod paste;
 pub mod project_list;
 pub mod project_manager;
@@ -44,7 +46,6 @@ pub mod toolbar;
 pub mod transfer_panel;
 pub mod tunnel_popup;
 pub mod unlock;
-pub mod win_link_card;
 pub mod win_link_confirm;
 
 use std::sync::Arc;
@@ -89,6 +90,15 @@ pub fn install_cjk_font(ctx: &egui::Context) {
 }
 
 /// App 的 UI 侧状态(与渲染/连接解耦)。
+/// F391:手机卡片的内容。`sid` 用于断开该会话手机时收起卡片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneLinkCard {
+    pub sid: mullion_store::SessionId,
+    pub title: String,
+    /// 提示文字(已自动复制到剪贴板的那段)。
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub session_manager_open: bool,
@@ -324,8 +334,10 @@ pub struct UiState {
     pub adb_ask_expanded: bool,
     /// F390:弹窗的回答。只承载意图,`queue.answer` 在 app.rs 施加点做。
     pub adb_ask_reply: Option<(crate::adb_ask::AskId, crate::adb_ask::Choice)>,
-    /// F402:开启成功后的底部小卡片标题。`Some` = 卡片开着。**非模态**,不进 `Modal`。
+    /// F402:开启成功后的右下角卡片标题。`Some` = 卡片开着。**非模态**,不进 `Modal`。
     pub win_link_card: Option<String>,
+    /// F391:手机连上后的右下角卡片。`Some` = 卡片开着。**非模态**,不进 `Modal`。
+    pub phone_link_card: Option<PhoneLinkCard>,
 
     /// 「分屏 → 显示/隐藏 pane 标题条」被点了(F83)。app.rs 消费后复位,
     /// 翻转 `Workspace::title_bars` 并重算几何(会改行数 → 必发 window_change)。
@@ -805,6 +817,8 @@ pub struct UiActions {
     pub phone_pane: Option<(mullion_core::layout::PaneId, pane_title::PhonePick)>,
     /// F402:成功卡片上点了「复制文字」。只是请求,剪贴板在 app.rs 写(同 `copy_last_error`)。
     pub win_link_card_copy: bool,
+    /// F391:手机卡片上点了「复制」。只是请求,剪贴板在 app.rs 写。
+    pub phone_link_card_copy: bool,
     /// F324:把 `.0` 那块 pane 拖到 `.1` 那块上松手 —— 请求两块换位。
     pub swap_panes: Option<(mullion_core::layout::PaneId, mullion_core::layout::PaneId)>,
     /// F36:点了标签栏(切换 / 关闭 / `+`)。
@@ -1351,14 +1365,40 @@ pub fn build_ui(
             &mut ui_state.adb_ask_reply,
         );
     }
-    // F402:成功卡片(非模态)。dismiss 就地清;复制只举手。
-    if let Some(title) = ui_state.win_link_card.clone() {
-        let out = win_link_card::show(ctx, &title);
-        if out.copy {
-            actions.win_link_card_copy = true;
+    // F402/F391:成功卡片(非模态,右下角)。dismiss 就地清;复制只举手。
+    {
+        let win_title = ui_state.win_link_card.clone();
+        let phone = ui_state.phone_link_card.clone();
+        let mut cards = Vec::new();
+        if let Some(t) = win_title.as_deref() {
+            cards.push(link_card::Card {
+                title: t,
+                body: crate::win_link::claude_md_snippet(),
+                hint: Some("已在跑的 shell 若找不到 win,重开即可"),
+            });
         }
-        if out.dismiss {
-            ui_state.win_link_card = None;
+        if let Some(p) = phone.as_ref() {
+            cards.push(link_card::Card {
+                title: &p.title,
+                body: &p.text,
+                hint: None,
+            });
+        }
+        let outs = link_card::show(ctx, &cards);
+        let mut outs = outs.into_iter();
+        if win_title.is_some() {
+            let out = outs.next().unwrap_or_default();
+            actions.win_link_card_copy |= out.copy;
+            if out.dismiss {
+                ui_state.win_link_card = None;
+            }
+        }
+        if phone.is_some() {
+            let out = outs.next().unwrap_or_default();
+            actions.phone_link_card_copy |= out.copy;
+            if out.dismiss {
+                ui_state.phone_link_card = None;
+            }
         }
     }
     // F53:内置编辑器。排在确认框之后 —— 确认框是模态,该盖在编辑器上面。

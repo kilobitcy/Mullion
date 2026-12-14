@@ -407,7 +407,7 @@ mod imp {
         let err_file =
             std::fs::File::create(&err_path).map_err(|e| format!("创建编译日志失败:{e}"))?;
         let read_err = || {
-            compile_err_tail(&String::from_utf8_lossy(
+            compile_err_tail(&crate::win_run::decode_remote(
                 &std::fs::read(&err_path).unwrap_or_default(),
             ))
         };

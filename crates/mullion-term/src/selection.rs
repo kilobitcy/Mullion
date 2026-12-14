@@ -33,7 +33,21 @@ pub struct SelRow {
     pub reaches_right_edge: bool,
     /// alacritty 记的软折行(`WRAPLINE`):程序写满一行后自动折到下一行。
     pub soft_wrapped: bool,
+    /// 最后一个非空格格子距网格右缘的空列数(0 = 写到了最后一列)。
+    /// Ink 按自己算的宽度硬切长 token,常比终端实际列数窄几格,这时
+    /// `reaches_right_edge` 为假但仍是被硬切开的同一个 token(见
+    /// [`EDGE_SLACK`])。
+    pub slack: usize,
 }
+
+/// 硬切位置距右缘的容差(列)。Claude Code(Ink)的折行宽度与终端列数会差几格
+/// (中文宽度/边距算法不同),严格要求「写满最后一列」认不出这类硬切。
+/// 双击(路径/URL)与 Alt+拖选共用这一个值。
+pub const EDGE_SLACK: usize = 12;
+
+/// 续行允许的前导空格数。Claude Code 给折行后的续行加两格悬挂缩进(消息前的
+/// `● ` 占的两格),v0.1.162 实机双击 URL 只选到第一行就是栽在这里。
+pub const CONT_INDENT: usize = 2;
 
 /// F335:把一段多行选区拼成**一行**(Alt+拖选)。
 ///
@@ -62,7 +76,7 @@ pub fn join_as_one_line(rows: &[SelRow]) -> String {
             continue;
         }
         if let Some(p) = prev {
-            if !(p.soft_wrapped || p.reaches_right_edge) {
+            if !(p.soft_wrapped || p.reaches_right_edge || cut_inside_path_token(p, text)) {
                 out.push(' ');
             }
         }
@@ -70,6 +84,26 @@ pub fn join_as_one_line(rows: &[SelRow]) -> String {
         prev = Some(row);
     }
     out.trim().to_string()
+}
+
+/// 上一行在容差内被切开(且不是切在 `/` 之后),且切开处是个路径/URL 形的词、续行又紧接路径字符
+/// 起头 → 同一个 token。只对「像路径」的行尾词放宽:词边界断行的行尾空白
+/// 是常态,单看距离会把普通英文词粘在一起。
+fn cut_inside_path_token(prev: &SelRow, next_text: &str) -> bool {
+    if prev.slack > EDGE_SLACK {
+        return false;
+    }
+    let tail = prev
+        .text
+        .trim_end()
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    let looks_like_path = !tail.is_empty()
+        && tail.chars().all(is_url_char)
+        && (tail.contains('/') || tail.contains("://"));
+    // 断点落在 `/` 之后多半是「目录 + 下一个参数」的词边界断行,不放宽。
+    looks_like_path && !tail.ends_with('/') && next_text.chars().next().is_some_and(is_path_char)
 }
 
 /// F371:算不算路径里的字符。只认 ASCII —— 中文文件名的路径会在中文处截断
@@ -133,7 +167,10 @@ pub fn url_span(
         let from = if r == sr { sc } else { 0 };
         let to = if r == er { ec } else { line.len() - 1 };
         for (c, &ch) in line.iter().enumerate().take(to + 1).skip(from) {
-            cells.push((r, c, ch));
+            // 容差续行时,非末行尾部的空格不属于 URL,摊平时跳过。
+            if ch != ' ' {
+                cells.push((r, c, ch));
+            }
         }
     }
     let chars: Vec<char> = cells.iter().map(|&(_, _, ch)| ch).collect();
@@ -178,6 +215,11 @@ pub fn url_span(
     None
 }
 
+/// 第 `r` 行最后一个非空格格子的列号;整行空白 → `None`。
+fn tail_col(rows: &[Vec<char>], r: usize) -> Option<usize> {
+    rows[r].iter().rposition(|&c| c != ' ')
+}
+
 /// 从 `(row, col)` 起按 `pred` 向两侧扩最大连续段,跨行判据见 [`path_span`]。
 /// 起点本身不满足 `pred` → `None`。
 fn run_span(
@@ -196,10 +238,21 @@ fn run_span(
         while sc > 0 && at(sr, sc - 1).is_some_and(pred) {
             sc -= 1;
         }
-        if sc == 0 && sr > 0 && at(sr - 1, last(sr - 1)).is_some_and(pred) {
-            sr -= 1;
-            sc = last(sr);
-            continue;
+        // 段首前面只有不超过 `CONT_INDENT` 格空格 → 可能是续行(Ink 的悬挂缩进)。
+        if sc <= CONT_INDENT && rows[sr][..sc].iter().all(|&c| c == ' ') && sr > 0 {
+            // 上一行最后一个非空格格子在容差内且满足 `pred` → 续上。
+            match tail_col(rows, sr - 1) {
+                Some(p)
+                    if last(sr - 1) - p <= EDGE_SLACK
+                        && at(sr - 1, p).is_some_and(pred)
+                        && (p == last(sr - 1) || at(sr - 1, p) != Some('/')) =>
+                {
+                    sr -= 1;
+                    sc = p;
+                    continue;
+                }
+                _ => {}
+            }
         }
         break;
     }
@@ -208,10 +261,21 @@ fn run_span(
         while ec < last(er) && at(er, ec + 1).is_some_and(pred) {
             ec += 1;
         }
-        if ec == last(er) && at(er + 1, 0).is_some_and(pred) {
-            er += 1;
-            ec = 0;
-            continue;
+        // 本行 `ec` 之后全是空格、且离右缘不超过容差(`ec == last` 是 0 空列的特例)。
+        let tail_blank = rows[er][ec + 1..].iter().all(|&c| c == ' ');
+        // 容差内(没写满)的断点落在 `/` 之后,多半是「目录 + 下一个参数」的词边界
+        // 断行,不是硬切;只有写满最后一列才无条件续。
+        let cut_after_slash = ec != last(er) && at(er, ec) == Some('/');
+        if tail_blank && last(er) - ec <= EDGE_SLACK && !cut_after_slash {
+            // 下一行第一个非空格格子在 `CONT_INDENT` 内且满足 `pred` → 续上。
+            let next = rows
+                .get(er + 1)
+                .and_then(|l| l.iter().position(|&c| c != ' '));
+            if let Some(k) = next.filter(|&k| k <= CONT_INDENT && at(er + 1, k).is_some_and(pred)) {
+                er += 1;
+                ec = k;
+                continue;
+            }
         }
         break;
     }
@@ -227,6 +291,7 @@ mod tests {
             text: text.into(),
             reaches_right_edge: edge,
             soft_wrapped: false,
+            slack: if edge { 0 } else { 99 },
         }
     }
 
@@ -260,6 +325,7 @@ mod tests {
                 text: "echo a".into(),
                 reaches_right_edge: true,
                 soft_wrapped: true,
+                slack: 0,
             },
             row(" b", false),
         ];
@@ -340,19 +406,74 @@ mod tests {
         assert_eq!(path_span(&g, 1, 2), want);
     }
 
-    /// 没写满就不续:那是词边界断行,下一行是另一段文字。
+    /// 离右缘超过容差(`EDGE_SLACK`)就不续:那是词边界断行,下一行是另一段文字。
     #[test]
-    fn a_path_that_stops_short_of_the_edge_does_not_continue() {
-        let g = grid(12, &["see a/bcde", "fgh/x.rs"]);
+    fn a_path_that_stops_well_short_of_the_edge_does_not_continue() {
+        let g = grid(40, &["see a/bcde", "fgh/x.rs"]);
         assert_eq!(path_span(&g, 0, 6), Some(((0, 4), (0, 9))));
         assert_eq!(path_span(&g, 1, 1), Some(((1, 0), (1, 7))));
     }
 
-    /// 写满了但下一行行首是空格(Ink 续行缩进)→ 不续。
+    /// 用户实报:Ink 在比终端窄几格处硬切,上一行没写满最后一列,但离右缘
+    /// 在容差内、下一行第 0 列接着写 → 同一条路径。两头都点一次。
+    /// 自证会变红:把 `run_span` 的 `<= EDGE_SLACK` 换回只认 `== 0`。
     #[test]
-    fn a_full_row_followed_by_an_indented_row_does_not_continue() {
+    fn a_path_cut_a_few_columns_before_the_edge_still_continues() {
+        let g = grid(20, &["see a/bcde", "f/gh.rs ok"]);
+        let want = Some(((0, 4), (1, 6)));
+        assert_eq!(path_span(&g, 0, 6), want);
+        assert_eq!(path_span(&g, 1, 2), want);
+    }
+
+    /// 容差内断在 `/` 之后:多半是「目录 + 下一个参数」的词边界断行,双击不续。
+    /// 自证会变红:删掉 `cut_after_slash`。
+    #[test]
+    fn a_break_right_after_a_slash_inside_the_slack_is_a_word_break() {
+        let g = grid(20, &["cp a/b/", "c/d.rs ok"]);
+        assert_eq!(path_span(&g, 0, 4), Some(((0, 3), (0, 6))));
+    }
+
+    /// Alt+拖选:行尾是路径形的词、离右缘在容差内、续行紧接路径字符 → 直接拼。
+    /// 自证会变红:删掉 `cut_inside_path_token` 那一项。
+    #[test]
+    fn alt_join_glues_a_path_cut_inside_the_slack() {
+        let mut a = row("● 见 projects/limei-capsule/asset", false);
+        a.slack = 8;
+        let b = row("s/voiceover.wav。", false);
+        assert_eq!(
+            join_as_one_line(&[a, b]),
+            "● 见 projects/limei-capsule/assets/voiceover.wav。"
+        );
+    }
+
+    /// Alt+拖选:行尾不是路径形的词,哪怕离右缘很近也只是词边界断行 → 补空格。
+    #[test]
+    fn alt_join_keeps_the_space_after_an_ordinary_word_near_the_edge() {
+        let mut a = row("git commit -m foo", false);
+        a.slack = 3;
+        let b = row("--amend", false);
+        assert_eq!(join_as_one_line(&[a, b]), "git commit -m foo --amend");
+    }
+
+    /// v0.1.162 实机:续行带两格悬挂缩进(`● ` 之后的折行)→ 照样续上。
+    /// 缩进多于 `CONT_INDENT` 格就不续(那是别的缩进文本)。
+    /// 自证会变红:把 `CONT_INDENT` 改成 0。
+    #[test]
+    fn a_full_row_followed_by_a_hanging_indent_continues_but_deep_indent_does_not() {
         let g = grid(10, &["see a/bcde", "  fgh"]);
-        assert_eq!(path_span(&g, 0, 6), Some(((0, 4), (0, 9))));
+        assert_eq!(path_span(&g, 0, 6), Some(((0, 4), (1, 4))));
+        assert_eq!(path_span(&g, 1, 3), Some(((0, 4), (1, 4))));
+        let deep = grid(10, &["see a/bcde", "     fgh"]);
+        assert_eq!(path_span(&deep, 0, 6), Some(((0, 4), (0, 9))));
+    }
+
+    /// 用户实报原样:URL 在行尾写满,续行缩进两格。
+    #[test]
+    fn a_url_cut_at_the_edge_with_an_indented_continuation_is_one_url() {
+        let g = grid(20, &["● see https://a.io/b/t", "  ag/v0.1.162 end"]);
+        let want = Some(((0, 6), (1, 12)));
+        assert_eq!(url_span(&g, 0, 10), want);
+        assert_eq!(url_span(&g, 1, 6), want);
     }
 
     /// F375:用户实报 —— 双击 `github` 得 `//github.com/…`,丢了 `https:`。

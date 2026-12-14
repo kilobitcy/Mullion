@@ -148,20 +148,20 @@ fn export_body(ui: &mut egui::Ui, t: &Theme, d: &mut PackDialog, out: &mut PackO
     ui.horizontal(|ui| {
         ui.label("口令");
         ui.add_space(SP_S);
-        ui.add(
-            egui::TextEdit::singleline(&mut d.pass)
-                .password(true)
-                .desired_width(field_w(avail, FIELD_W_M, 0.0)),
+        super::password_field::add(
+            ui,
+            egui::TextEdit::singleline(&mut d.pass).password(true),
+            field_w(avail, FIELD_W_M, 0.0),
         );
     });
     ui.add_space(SP_XS);
     ui.horizontal(|ui| {
         ui.label("再输一遍");
         ui.add_space(SP_S);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut d.confirm)
-                .password(true)
-                .desired_width(field_w(avail, FIELD_W_M, 0.0)),
+        let resp = super::password_field::add(
+            ui,
+            egui::TextEdit::singleline(&mut d.confirm).password(true),
+            field_w(avail, FIELD_W_M, 0.0),
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && d.export_ready() {
             *out = PackOut::Export;
@@ -217,10 +217,10 @@ fn import_body(
         ui.horizontal(|ui| {
             ui.label("口令");
             ui.add_space(SP_S);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut d.pass)
-                    .password(true)
-                    .desired_width(field_w(avail, FIELD_W_M, 0.0)),
+            let resp = super::password_field::add(
+                ui,
+                egui::TextEdit::singleline(&mut d.pass).password(true),
+                field_w(avail, FIELD_W_M, 0.0),
             );
             if resp.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))

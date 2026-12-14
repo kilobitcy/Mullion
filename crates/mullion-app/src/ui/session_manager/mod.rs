@@ -1024,11 +1024,10 @@ pub(super) fn secret_edit(
                 // 刻度调整时会静默带崩这里。
                 let reserve = button_reserve(ui, "撤销") + crate::ui::metrics::TEXT_EDIT_MARGIN_X;
                 let w = field_w(ui.available_width(), FIELD_W_M, reserve);
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .id_salt(id)
-                        .password(true)
-                        .desired_width(w),
+                crate::ui::password_field::add(
+                    ui,
+                    egui::TextEdit::singleline(value).id_salt(id).password(true),
+                    w,
                 );
                 if ui.small_button("撤销").clicked() {
                     *touched = false;
@@ -1050,12 +1049,13 @@ pub(super) fn secret_edit(
                 }
             } else {
                 let w = field_w(ui.available_width(), FIELD_W_M, 0.0);
-                let resp = ui.add(
+                let resp = crate::ui::password_field::add(
+                    ui,
                     egui::TextEdit::singleline(value)
                         .id_salt(id)
                         .password(true)
-                        .hint_text(theme::hint_text(t, empty_hint))
-                        .desired_width(w),
+                        .hint_text(theme::hint_text(t, empty_hint)),
+                    w,
                 );
                 if resp.gained_focus() {
                     *touched = true;

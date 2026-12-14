@@ -140,6 +140,10 @@ pub struct Emulator {
     selection_held: bool,
     /// F309:松手那一刻的选区与其文本。见 [`Emulator::hold_selection`]。
     kept: Option<(Selection, String)>,
+    /// 当前选区是双击路径/URL 选出来的(可能跨硬切的行)。这类选区的文本
+    /// 取出时要去掉行间换行:tmux 重画的硬切行不带 `WRAPLINE`,上游会在行间
+    /// 补 `\n`,而路径/URL 里不可能有换行。
+    token_sel: bool,
 }
 
 impl Emulator {
@@ -203,6 +207,7 @@ impl Emulator {
             requested_history: history,
             selection_held: false,
             kept: None,
+            token_sel: false,
         }
     }
 
@@ -674,6 +679,7 @@ impl Emulator {
                 sel.update(self.point_at(ec as u16, er as u16), Side::Right);
                 self.term.selection = Some(sel);
                 self.kept = None;
+                self.token_sel = true;
                 return;
             }
         }
@@ -684,11 +690,13 @@ impl Emulator {
         };
         self.term.selection = Some(Selection::new(ty, point, side_of(side)));
         self.kept = None;
+        self.token_sel = false;
     }
 
     /// 更新选区终点(拖拽中)。没有活跃选区时静默忽略。
     pub fn selection_update(&mut self, col: u16, row: u16, side: CellSide) {
         let point = self.point_at(col, row);
+        self.token_sel = false;
         if let Some(sel) = self.term.selection.as_mut() {
             sel.update(point, side_of(side));
         }
@@ -697,6 +705,7 @@ impl Emulator {
     /// 清除选区(点空白、按键、断开连接时调)。
     pub fn selection_clear(&mut self) {
         self.term.selection = None;
+        self.token_sel = false;
         self.selection_held = false;
         self.kept = None;
     }
@@ -711,7 +720,14 @@ impl Emulator {
     /// 折叠成了同一个 `None`。这是有意的:上层只用它判断要不要写剪贴板,
     /// 选一段空白不值得覆盖用户剪贴板里的内容。
     pub fn selection_text(&self) -> Option<String> {
-        self.term.selection_to_string().filter(|s| !s.is_empty())
+        let text = self.term.selection_to_string()?;
+        let text = if self.token_sel {
+            // 路径/URL 里没有空白:去掉行间换行,也去掉续行的悬挂缩进。
+            text.chars().filter(|c| !c.is_whitespace()).collect()
+        } else {
+            text
+        };
+        (!text.is_empty()).then_some(text)
     }
 
     /// F335:当前选区拼成一行的文本(Alt+拖选)。第二项 = 真的合并了多行
@@ -746,6 +762,15 @@ impl Emulator {
                     reaches_right_edge: (edge.c != ' ' && edge.c != '\0')
                         || edge.flags.contains(Flags::WIDE_CHAR_SPACER),
                     soft_wrapped: edge.flags.contains(Flags::WRAPLINE),
+                    // 从右缘往左数连续的空格/空单元格。
+                    slack: (0..grid.columns())
+                        .rev()
+                        .take_while(|&c| {
+                            let cell = &grid[line][Column(c)];
+                            (cell.c == ' ' || cell.c == '\0')
+                                && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        })
+                        .count(),
                 }
             })
             .collect();
@@ -1458,6 +1483,40 @@ mod tests {
         emu.scroll(Scroll::Top);
         emu.selection_start(12, 0, SelectionKind::Semantic, CellSide::Left);
         assert_eq!(emu.selection_text().as_deref(), Some("docs/a/b-design.md"));
+    }
+
+    /// 用户实报:Claude Code 把长路径在比终端窄几格处硬切成两行,双击只选得到
+    /// 半截。第一行没写满最后一列(空 6 列),第二行从第 0 列接着写。
+    /// 自证会变红:把 `run_span` 的容差判据换回「必须写满最后一列」。
+    #[test]
+    fn double_clicking_a_path_cut_a_few_columns_before_the_edge_takes_both_halves() {
+        let mut emu = Emulator::new(30, 3);
+        emu.feed(b"see projects/limei/asset\r\ns/voiceover.wav ok");
+        for (col, row) in [(10, 0), (22, 0), (3, 1)] {
+            emu.selection_start(col, row, SelectionKind::Semantic, CellSide::Left);
+            assert_eq!(
+                emu.selection_text().as_deref(),
+                Some("projects/limei/assets/voiceover.wav"),
+                "点在 ({col},{row})"
+            );
+        }
+    }
+
+    /// v0.1.162 实机复现:`● ` 开头的消息里 URL 写满右缘,续行带两格悬挂缩进。
+    /// 双击任一半截得到整条 URL,复制文本不含换行与缩进。
+    /// 自证会变红:把 `CONT_INDENT` 改成 0,或去掉 `token_sel` 对空白的过滤。
+    #[test]
+    fn double_clicking_a_url_whose_continuation_is_indented_takes_both_rows() {
+        let mut emu = Emulator::new(24, 3);
+        emu.feed(b"* v1 https://a.io/rel/t\r\n  ag/v0.1.162 end");
+        for (col, row) in [(10, 0), (3, 1)] {
+            emu.selection_start(col, row, SelectionKind::Semantic, CellSide::Left);
+            assert_eq!(
+                emu.selection_text().as_deref(),
+                Some("https://a.io/rel/tag/v0.1.162"),
+                "点在 ({col},{row})"
+            );
+        }
     }
 
     /// F375:双击 URL 选整条含协议头(用户实报:原先得 `//github.com/…`)。

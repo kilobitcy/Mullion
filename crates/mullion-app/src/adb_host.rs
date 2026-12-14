@@ -102,6 +102,43 @@ pub fn find_adb() -> Option<PathBuf> {
     all.into_iter().find(|p| p.is_file())
 }
 
+/// F405:adb server 的日志(`start-server` 失败的真实原因只写在这里)。
+/// Windows 是 `%TEMP%\adb.log`;其它平台文件名带 uid,不查。
+fn server_log_path() -> Option<PathBuf> {
+    cfg!(windows).then(|| std::env::temp_dir().join("adb.log"))
+}
+
+/// F405:从 adb.log 取最后一次启动(最后一个 `--- adb starting` 之后)的致命行正文。
+/// 只看最后一段:旧段的失败不能冒充本次原因。
+pub fn start_failure_reason(log: &str) -> Option<String> {
+    let seg = log.rfind("--- adb starting").map_or(log, |i| &log[i..]);
+    seg.lines().rev().find_map(|line| {
+        // 日期 时间 pid tid 级别 标签 : 正文
+        let mut it = line.split_whitespace();
+        (it.nth(4) == Some("F")).then_some(())?;
+        let (_, msg) = line.split_once(" : ")?;
+        let msg = msg.trim();
+        // 去掉 `main.cpp:168 ` 这类源码位置前缀
+        let msg = match msg.split_once(' ') {
+            Some((loc, rest)) if loc.contains(".cpp:") => rest,
+            _ => msg,
+        };
+        Some(msg.to_string())
+    })
+}
+
+/// F405:`start-server` 后仍连不上时给用户的话。
+pub fn start_failed_text(reason: Option<&str>) -> String {
+    let Some(r) = reason else {
+        return NOT_RUNNING.to_string();
+    };
+    let mut s = format!("本机 adb 启动失败:{r}");
+    if r.contains("(10013)") {
+        s.push_str("。5037 端口无权绑定(常见于被其他账户的进程占用),请在管理员 PowerShell 里运行一次 adb start-server 后重试");
+    }
+    s
+}
+
 /// 保证本机 adb server 在跑:已在跑直接返回;否则找 adb 并 `start-server`。
 pub async fn ensure_server() -> Result<(), String> {
     if query(SERVER).await.is_ok() {
@@ -128,7 +165,15 @@ pub async fn ensure_server() -> Result<(), String> {
         Ok(Ok(Err(e))) => return Err(format!("启动本机 adb 失败:{e}")),
         Ok(Ok(Ok(_))) => {}
     }
-    query(SERVER).await.map(|_| ())
+    if query(SERVER).await.is_ok() {
+        return Ok(());
+    }
+    let log = server_log_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    Err(start_failed_text(
+        log.as_deref().and_then(start_failure_reason).as_deref(),
+    ))
 }
 
 #[cfg(test)]
@@ -207,6 +252,37 @@ mod tests {
                 .await;
         });
         assert_eq!(query(addr).await, Ok(DeviceStatus::Connected("P50".into())));
+    }
+
+    /// F405:只认最后一次启动那段的致命行;旧段的失败不能冒充本次原因。
+    #[test]
+    fn the_start_failure_reason_comes_from_the_last_start_only() {
+        let log = "\
+12-10 11:29:17.859  7592 17592 F adb     : main.cpp:168 could not install *smartsocket* listener: cannot bind to 127.0.0.1:5037: 旧的 (10013)
+--- adb starting (pid 20692) ---
+12-10 11:43:02.195 20692 19616 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-10 11:43:02.762 20692 19616 F adb     : main.cpp:168 could not install *smartsocket* listener: cannot bind to 127.0.0.1:5037: 访问被拒 (10013)
+";
+        let r = start_failure_reason(log).unwrap();
+        assert_eq!(
+            r,
+            "could not install *smartsocket* listener: cannot bind to 127.0.0.1:5037: 访问被拒 (10013)"
+        );
+        // 最后一段没有致命行(启动成功或还在写)= 不给原因
+        let ok = format!(
+            "{log}--- adb starting (pid 1) ---\n12-10 11:50:00.152 1 2 I adb     : main.cpp:65 x\n"
+        );
+        assert_eq!(start_failure_reason(&ok), None);
+    }
+
+    #[test]
+    fn a_failed_start_names_the_reason_and_hints_at_10013() {
+        let e = start_failed_text(Some("cannot bind to 127.0.0.1:5037: x (10013)"));
+        assert!(e.starts_with("本机 adb 启动失败:cannot bind"), "{e}");
+        assert!(e.contains("管理员"), "10013 须给出处理办法:{e}");
+        let e = start_failed_text(Some("something else"));
+        assert!(!e.contains("管理员"), "{e}");
+        assert_eq!(start_failed_text(None), NOT_RUNNING);
     }
 
     #[tokio::test]

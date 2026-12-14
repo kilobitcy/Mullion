@@ -47,10 +47,10 @@ pub fn show(ctx: &egui::Context, t: &Theme, draft: &mut UnlockDraft) -> UnlockOu
             ui.horizontal(|ui| {
                 ui.label("主密码");
                 ui.add_space(SP_S);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut draft.password)
-                        .password(true)
-                        .desired_width(field_w(avail, FIELD_W_M, 0.0)),
+                let resp = super::password_field::add(
+                    ui,
+                    egui::TextEdit::singleline(&mut draft.password).password(true),
+                    field_w(avail, FIELD_W_M, 0.0),
                 );
                 // 回车 = 解锁。`lost_focus()` 单独一个条件不够 —— 点到别处也会
                 // 失焦,那种情况下不该当成提交。

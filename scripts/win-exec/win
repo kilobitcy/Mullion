@@ -36,8 +36,10 @@ b64() { base64 -w0; }
 
 # 交给 Windows 默认 shell(PowerShell)的单行前导。不走 .ps1:Win11 默认执行策略不让跑脚本文件,
 # 而命令行传入的代码不受它管。用户脚本以 UTF-8 base64 传,绕开 sshd→PowerShell 的引号重解析。
-prelude='$ProgressPreference="SilentlyContinue";[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$mw=Join-Path $env:LOCALAPPDATA "mullion-win";'
-guard='try{Add-Type -Path (Join-Path $mw "MullionWin.dll");$g=[MullionWin]::Guard()}catch{$g="$_"};if($g -notlike "guarded*"){[Console]::Error.WriteLine("win: watchdog off ($g); run: win install")};'
+# **整行不得出现双引号**:sshd 把命令原样拼进 `<默认shell> -c <命令>`,Windows PowerShell 5.1 对裸双引号
+# 宽容,而 pwsh 6/7(.NET Core 的命令行解析)会把它们吃掉,整段脚本解析失败。所以这里一律单引号、不用字符串插值。
+prelude='$ProgressPreference='"'"'SilentlyContinue'"'"';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$mw=Join-Path $env:LOCALAPPDATA '"'"'mullion-win'"'"';'
+guard='try{Add-Type -Path (Join-Path $mw '"'"'MullionWin.dll'"'"');$g=[MullionWin]::Guard()}catch{$g=[string]$_};if($g -notlike '"'"'guarded*'"'"'){[Console]::Error.WriteLine('"'"'win: watchdog off ('"'"'+$g+'"'"'); run: win install'"'"')};'
 body() { # body <b64>
   printf '%s' "\$global:LASTEXITCODE=0;try{& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$1'))))}catch{[Console]::Error.WriteLine(\$_);exit 1};exit \$LASTEXITCODE"
 }

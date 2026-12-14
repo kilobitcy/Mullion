@@ -162,6 +162,34 @@ pub fn title_text(
     tail(parts.join(" · "))
 }
 
+/// 窄条上的缩短标题:去掉序号与目录名,只留 `主机 · 项目`(没项目留 tmux 名)。
+/// 断开 / 连接中 / 有提示这类自带状态说明的标题不缩短,原样返回 [`title_text`]。
+#[allow(clippy::too_many_arguments)]
+pub fn title_text_short(
+    index: usize,
+    host: Option<&str>,
+    dir: Option<&str>,
+    tmux: Option<&str>,
+    project: Option<&str>,
+    status: PaneStatus,
+    notice: Option<&str>,
+    drawer: bool,
+) -> String {
+    let Some(h) = host else {
+        return title_text(index, host, dir, tmux, project, status, notice, drawer);
+    };
+    if status == PaneStatus::Disconnected || notice.is_some() {
+        return title_text(index, host, dir, tmux, project, status, notice, drawer);
+    }
+    let mut parts = Vec::new();
+    if drawer {
+        parts.push("抽屉".to_string());
+    }
+    parts.push(h.to_string());
+    parts.extend(project.or(tmux).map(str::to_string));
+    parts.join(" · ")
+}
+
 /// 画一批标题条,返回被点了 × 的 pane(每帧至多一个)。
 ///
 /// 用 `Area` 而非 `Panel`:标题条要跟着 pane 的绝对像素走,`Panel` 只会
@@ -327,6 +355,18 @@ fn small_action_button(ui: &mut egui::Ui, id: egui::Id, mark: Mark, t: &Theme) -
     resp
 }
 
+/// F403:Windows 徽标外沿高度。与换位箭头(≈ 0.8·BUTTON_SIZE)齐平。
+const WIN_GLYPH_H: f32 = BUTTON_SIZE * 0.8;
+/// F403:手机机身高度。窄高形状在同高下显得小,比徽标高一点才视觉等大。
+const PHONE_GLYPH_H: f32 = BUTTON_SIZE * 0.92;
+
+/// 反推给 `icon::shapes` 的虚拟方框:使单位半边长 `h` 正好等于 `unit`
+/// (`shapes` 内部按 INSET 收边,`h = side · (0.5 − INSET)`)。
+fn link_glyph_box(center: egui::Pos2, unit: f32) -> egui::Rect {
+    let side = unit / (0.5 - crate::ui::icon::INSET);
+    egui::Rect::from_center_size(center, egui::Vec2::splat(side))
+}
+
 /// F403:标题条上的 Windows 连接图标。形态全由 `menu`(节点级)推导:
 /// 灰 = 点击开启;转圈 = 开启中,点击取消;accent = 已开启,点击关闭;暗 = 不可用。
 /// 调用方保证 `menu != Hidden`。尺寸同 `small_action_button`,固定 id。
@@ -356,12 +396,17 @@ fn link_icon(
     };
     let resp = ui.interact(rect, id, sense);
     let hot = pick.is_some() && resp.hovered();
-    if hot {
+    // 已开启 = 实心 accent 底 + 深色徽标(只换前景色和凹槽底色太接近,实机看不出开没开)。
+    let on = (menu == WinMenu::Close).then_some(t.accent);
+    if let Some(bg) = on {
+        ui.painter().rect_filled(rect, 3.0, theme::c32(bg));
+    } else if hot {
         ui.painter()
             .rect_filled(rect, 3.0, theme::c32(t.panel_head));
     }
     let color = theme::c32(match menu {
-        WinMenu::Cancel | WinMenu::Close => t.accent,
+        WinMenu::Close => t.accent_fg,
+        WinMenu::Cancel => t.accent,
         WinMenu::Start if hot => t.fg_strong,
         WinMenu::Start => t.fg_muted,
         WinMenu::StartDisabled(_) | WinMenu::Hidden => t.fg_dim,
@@ -377,11 +422,11 @@ fn link_icon(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     } else {
-        // 实心四格不能按线条图标的 INSET 收边画(只剩 6px 一点,实机看不清):
-        // 反推一个虚拟方框,让徽标外沿(±0.9)正好撑满 BUTTON_SIZE 高。
-        let side = BUTTON_SIZE / (1.8 * (0.5 - crate::ui::icon::INSET));
+        // 实心四格不能按线条图标的 INSET 收边画(只剩 6px 一点,实机看不清);
+        // 撑满 BUTTON_SIZE 又比邻居(文件夹/换位箭头)大一圈(实机截图)。
+        // 外沿(±0.9)取 WIN_GLYPH_H 高,与换位箭头的视觉高度齐平。
         ui.painter().extend(crate::ui::icon::shapes(
-            egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side)),
+            link_glyph_box(rect.center(), WIN_GLYPH_H / 1.8),
             crate::ui::icon::Glyph::WinLink,
             egui::Stroke::new((BUTTON_SIZE * 0.10).max(1.0), color),
         ));
@@ -418,13 +463,22 @@ fn phone_icon(
     };
     let resp = ui.interact(rect, id, sense);
     let hot = pick.is_some() && resp.hovered();
-    if hot {
-        ui.painter()
-            .rect_filled(rect, 3.0, theme::c32(t.panel_head));
+    // 已连接 / 告警 = 实心底 + 深色机器人(理由同 `link_icon`)。
+    let on = match menu {
+        PhoneMenu::Connected(_) => Some(t.accent),
+        PhoneMenu::Warn(_) => Some(t.warn),
+        _ => None,
+    };
+    let under = match on {
+        Some(bg) => bg,
+        None if hot => t.panel_head,
+        None => t.sunken_bg,
+    };
+    if on.is_some() || hot {
+        ui.painter().rect_filled(rect, 3.0, theme::c32(under));
     }
     let color = theme::c32(match menu {
-        PhoneMenu::Connected(_) => t.accent,
-        PhoneMenu::Warn(_) => t.warn,
+        PhoneMenu::Connected(_) | PhoneMenu::Warn(_) => t.accent_fg,
         PhoneMenu::Idle if hot => t.fg_strong,
         PhoneMenu::Idle => t.fg_muted,
         PhoneMenu::Connecting | PhoneMenu::Disabled(_) | PhoneMenu::Hidden => t.fg_dim,
@@ -440,11 +494,18 @@ fn phone_icon(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     } else {
+        // 按 INSET 收边画只剩 3×6px 一条(实机截图看不清):机身高(±1.0)取 PHONE_GLYPH_H。
+        let glyph_box = link_glyph_box(rect.center(), PHONE_GLYPH_H / 2.0);
         ui.painter().extend(crate::ui::icon::shapes(
-            glyph_rect,
+            glyph_box,
             crate::ui::icon::Glyph::Phone,
-            egui::Stroke::new(1.5, color),
+            egui::Stroke::new((BUTTON_SIZE * 0.10).max(1.0), color),
         ));
+        // 眼睛 = 在实心头上挖洞,用图标底下的颜色画。
+        let (eyes, r) = crate::ui::icon::android_eyes(glyph_box);
+        for e in eyes {
+            ui.painter().circle_filled(e, r, theme::c32(under));
+        }
     }
     let once = resp.clicked() && !resp.double_clicked() && !resp.triple_clicked();
     let resp = resp.on_hover_text(hover);
@@ -899,44 +960,150 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                             ),
                         );
                     }
-                    // F339:远端端口格(`CDP:9222 +1`),先于状态段加入,所以夹在按钮组
-                    // 与状态段之间。放不下标题时整格不画(与状态段同一取舍)。
-                    if let Some((text, hover)) = &v.ports {
-                        let font = egui::FontId::proportional(12.0);
-                        let w = ui
-                            .painter()
-                            .layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE)
+                    // F339/F298:端口格与状态段。这一刻 `available_width` 已扣掉按钮组与
+                    // 连接图标组,由 `node_stats::plan` 一次定档:完整 → 缩写 → 标题缩短
+                    // → 端口让位 → 状态段让位(用户确认的顺序)。降级过的,悬停任一处
+                    // 弹出完整内容。
+                    let small = egui::FontId::proportional(12.0);
+                    let body = egui::TextStyle::Body.resolve(ui.style());
+                    let spacing = ui.spacing().item_spacing.x;
+                    let measure = |ui: &egui::Ui, s: &str, f: &egui::FontId| -> f32 {
+                        ui.painter()
+                            .layout_no_wrap(s.to_string(), f.clone(), egui::Color32::WHITE)
                             .size()
                             .x
-                            + ui.spacing().item_spacing.x * 2.0;
-                        let title_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                title_text(
-                                    v.index,
-                                    v.host,
-                                    v.cwd_leaf.as_deref(),
-                                    v.tmux,
-                                    v.project,
-                                    v.status,
-                                    v.notice,
-                                    v.drawer,
-                                ),
-                                font.clone(),
-                                egui::Color32::WHITE,
-                            )
-                            .size()
-                            .x;
-                        if crate::node_stats::stats_fit(ui.available_width(), w, title_w) {
+                    };
+                    let sep = " · ";
+                    let stats_w = |ui: &egui::Ui, short: bool| -> f32 {
+                        if v.stats.is_empty() {
+                            return 0.0;
+                        }
+                        v.stats
+                            .iter()
+                            .map(|p| {
+                                let t = if short {
+                                    crate::node_stats::short_text(&p.text)
+                                } else {
+                                    p.text.clone()
+                                };
+                                measure(ui, &t, &small)
+                            })
+                            .sum::<f32>()
+                            // 实际画的是 `sep.trim()`(「·」),不是带两侧空格的 `sep`;
+                            // n 格 + (n-1) 个分隔符 = 2n-1 个部件,各隔一个 item_spacing。
+                            + measure(ui, sep.trim(), &small)
+                                * v.stats.len().saturating_sub(1) as f32
+                            + spacing * (2 * v.stats.len()).saturating_sub(1) as f32
+                            // 国家格比文字多出内边距(F323),计入以免低估占宽。
+                            + if v.stats.iter().any(|p| p.is_country) {
+                                COUNTRY_PAD.x
+                            } else {
+                                0.0
+                            }
+                    };
+                    let ports_w = |ui: &egui::Ui, short: bool| -> f32 {
+                        let Some((text, _)) = &v.ports else {
+                            return 0.0;
+                        };
+                        let t = if short {
+                            crate::node_stats::short_ports(text)
+                        } else {
+                            text.clone()
+                        };
+                        // 后面跟着竖线时(状态段非空)一并计入。
+                        measure(ui, &t, &small)
+                            + spacing * 2.0
+                            + if v.stats.is_empty() {
+                                0.0
+                            } else {
+                                measure(ui, "|", &small) + spacing * 2.0
+                            }
+                    };
+                    let full_title = title_text(
+                        v.index,
+                        v.host,
+                        v.cwd_leaf.as_deref(),
+                        v.tmux,
+                        v.project,
+                        v.status,
+                        v.notice,
+                        v.drawer,
+                    );
+                    let short_title = title_text_short(
+                        v.index,
+                        v.host,
+                        v.cwd_leaf.as_deref(),
+                        v.tmux,
+                        v.project,
+                        v.status,
+                        v.notice,
+                        v.drawer,
+                    );
+                    // 标题左侧的状态点、图标、待办灯占的宽度。
+                    let side = icon_side(inner.height());
+                    let lead = measure(ui, "●", &body)
+                        + spacing
+                        + if icon_of(v.appearance, v.project_icon).is_some() {
+                            side + spacing
+                        } else {
+                            0.0
+                        }
+                        + if v.attention { side + spacing } else { 0.0 };
+                    let plan = crate::node_stats::bar_plan(
+                        ui.available_width(),
+                        &crate::node_stats::Widths {
+                            ports_full: ports_w(ui, false),
+                            ports_short: ports_w(ui, true),
+                            stats_full: stats_w(ui, false),
+                            stats_short: stats_w(ui, true),
+                            title_full: lead + measure(ui, &full_title, &body),
+                            title_short: lead + measure(ui, &short_title, &body),
+                        },
+                    );
+                    use crate::node_stats::Form;
+                    let degraded = (v.ports.is_some() && plan.ports != Form::Full)
+                        || (!v.stats.is_empty() && plan.stats != Form::Full)
+                        || (plan.title_short && short_title != full_title);
+                    let tip: Option<String> = degraded.then(|| {
+                        let mut t = full_title.clone();
+                        if !v.stats.is_empty() {
+                            let line: Vec<&str> = v.stats.iter().map(|p| p.text.as_str()).collect();
+                            t.push('\n');
+                            t.push_str(&line.join(sep));
+                        }
+                        if let Some((text, _)) = &v.ports {
+                            t.push('\n');
+                            t.push_str(text);
+                        }
+                        t
+                    });
+                    let with_tip = |own: &str| -> String {
+                        match &tip {
+                            Some(t) => format!("{own}\n\n{t}"),
+                            None => own.to_string(),
+                        }
+                    };
+                    if let Some(t) = &tip {
+                        if let Some(d) = &drag {
+                            d.clone().on_hover_text(t.clone());
+                        }
+                    }
+                    if let Some((text, hover)) = &v.ports {
+                        if plan.ports != Form::Hidden {
+                            let shown = if plan.ports == Form::Short {
+                                crate::node_stats::short_ports(text)
+                            } else {
+                                text.clone()
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(text.clone())
-                                        .font(font)
+                                    egui::RichText::new(shown)
+                                        .font(small.clone())
                                         .color(theme::c32(t.fg_muted)),
                                 )
                                 .selectable(false),
                             )
-                            .on_hover_text(hover);
+                            .on_hover_text(with_tip(hover));
                             // 与状态段之间的竖线(状态段为空时不画)。
                             if !v.stats.is_empty() {
                                 ui.add(
@@ -950,81 +1117,49 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                             }
                         }
                     }
-                    // F298:节点状态段,摆在项目按钮左边(right_to_left,先加的
-                    // 在右,所以是「按钮组左边、标题右边」)。`.rev()`——`pieces()`
-                    // 给的是内存/磁盘/国家从左到右的阅读顺序,right_to_left 布局
-                    // 里要反过来加才能保持同样的阅读顺序。放不下时整段不画,
-                    // 状态段先于标题让位(`node_stats::stats_fit`,用户确认的
-                    // 取舍:认 pane 靠标题)。
-                    if !v.stats.is_empty() {
-                        let font = egui::FontId::proportional(12.0);
-                        let sep = " · ";
-                        let measure = |ui: &egui::Ui, s: &str| -> f32 {
-                            ui.painter()
-                                .layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE)
-                                .size()
-                                .x
-                        };
-                        let stats_w: f32 = v.stats.iter().map(|p| measure(ui, &p.text)).sum::<f32>()
-                                + measure(ui, sep) * v.stats.len().saturating_sub(1) as f32
-                                + ui.spacing().item_spacing.x * (2 * v.stats.len()) as f32
-                                // 国家格比文字多出内边距(F323),计入以免低估占宽。
-                                + if v.stats.iter().any(|p| p.is_country) {
-                                    COUNTRY_PAD.x
-                                } else {
-                                    0.0
-                                };
-                        let title_w = measure(
-                            ui,
-                            &title_text(
-                                v.index,
-                                v.host,
-                                v.cwd_leaf.as_deref(),
-                                v.tmux,
-                                v.project,
-                                v.status,
-                                v.notice,
-                                v.drawer,
-                            ),
-                        );
-                        if crate::node_stats::stats_fit(ui.available_width(), stats_w, title_w) {
-                            for (i, p) in v.stats.iter().rev().enumerate() {
-                                if i > 0 {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(sep.trim())
-                                                .font(font.clone())
-                                                .color(theme::c32(t.fg_dim)),
-                                        )
-                                        .selectable(false),
-                                    );
-                                }
-                                let color = theme::c32(if p.warn { t.warn } else { t.fg_muted });
-                                if p.is_country {
-                                    let r = country_cell(
-                                        ui,
-                                        country_id(v.geom.id),
-                                        &p.text,
-                                        font.clone(),
-                                        color,
-                                        p.spinning,
-                                        t,
-                                    );
-                                    click_rects.push(r.rect);
-                                    if r.on_hover_text(&p.hover).clicked() {
-                                        action.refresh_node = Some(v.geom.id);
-                                    }
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(p.text.clone())
-                                                .font(font.clone())
-                                                .color(color),
-                                        )
-                                        .selectable(false),
+                    // F298:`.rev()`——`pieces()` 给的是从左到右的阅读顺序,
+                    // right_to_left 布局里要反过来加才能保持同样的阅读顺序。
+                    if !v.stats.is_empty() && plan.stats != Form::Hidden {
+                        let font = small.clone();
+                        for (i, p) in v.stats.iter().rev().enumerate() {
+                            if i > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(sep.trim())
+                                            .font(font.clone())
+                                            .color(theme::c32(t.fg_dim)),
                                     )
-                                    .on_hover_text(&p.hover);
+                                    .selectable(false),
+                                );
+                            }
+                            let color = theme::c32(if p.warn { t.warn } else { t.fg_muted });
+                            let shown = if plan.stats == Form::Short {
+                                crate::node_stats::short_text(&p.text)
+                            } else {
+                                p.text.clone()
+                            };
+                            if p.is_country {
+                                let r = country_cell(
+                                    ui,
+                                    country_id(v.geom.id),
+                                    &shown,
+                                    font.clone(),
+                                    color,
+                                    p.spinning,
+                                    t,
+                                );
+                                click_rects.push(r.rect);
+                                if r.on_hover_text(with_tip(&p.hover)).clicked() {
+                                    action.refresh_node = Some(v.geom.id);
                                 }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(shown).font(font.clone()).color(color),
+                                    )
+                                    .selectable(false),
+                                )
+                                .on_hover_text(with_tip(&p.hover));
                             }
                         }
                     }
@@ -1087,27 +1222,24 @@ pub fn show(ctx: &egui::Context, t: &Theme, views: &[TitleView<'_>]) -> TitleAct
                             egui::Label::new(egui::RichText::new("●").color(theme::c32(dot)))
                                 .selectable(false),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(title_text(
-                                    v.index,
-                                    v.host,
-                                    v.cwd_leaf.as_deref(),
-                                    v.tmux,
-                                    v.project,
-                                    v.status,
-                                    v.notice,
-                                    v.drawer,
-                                ))
-                                .color(theme::c32(if v.focused {
-                                    t.fg_strong
-                                } else {
-                                    t.fg_muted
-                                })),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
+                        let title =
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(if plan.title_short {
+                                        short_title.as_str()
+                                    } else {
+                                        full_title.as_str()
+                                    })
+                                    .color(theme::c32(
+                                        if v.focused { t.fg_strong } else { t.fg_muted },
+                                    )),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        if let Some(t) = &tip {
+                            title.on_hover_text(t.clone());
+                        }
                     });
                 });
                 if let Some(drag) = drag {
@@ -2075,6 +2207,222 @@ mod tests {
         );
     }
 
+    fn narrowing_view(title_w: u32) -> (egui::Context, Vec<egui::Shape>) {
+        let views = [TitleView {
+            geom: geom_with_title_width(1, title_w),
+            index: 3,
+            project: Some("本地部署LLM"),
+            project_icon: None,
+            host: Some("Brain"),
+            status: PaneStatus::Live,
+            focused: true,
+            appearance: None,
+            cwd_leaf: Some("LocalLLMLab".to_string()),
+            tmux: None,
+            notice: None,
+            drawer: false,
+            stats: wide_stats(),
+            ports: Some(("CDP:9222".into(), "h".into())),
+            attention: false,
+            win_menu: crate::win_link::WinMenu::Hidden,
+            phone: crate::phone_link::PhoneMenu::Hidden,
+        }];
+        let ctx = egui::Context::default();
+        let t = crate::theme::MULLION_DARK;
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(Default::default(), |ctx| {
+                show(ctx, &t, &views);
+            });
+            shapes = out.shapes.into_iter().map(|cs| cs.shape).collect();
+        }
+        (ctx, shapes)
+    }
+
+    /// 缩短标题:去掉序号与目录名,只留 `主机 · 项目`;自带状态说明的标题不缩短。
+    #[test]
+    fn the_short_title_drops_the_index_and_the_directory() {
+        let live = |notice| {
+            title_text_short(
+                3,
+                Some("Brain"),
+                Some("LocalLLMLab"),
+                Some("tm"),
+                Some("本地部署LLM"),
+                PaneStatus::Live,
+                notice,
+                false,
+            )
+        };
+        assert_eq!(live(None), "Brain · 本地部署LLM");
+        assert_eq!(
+            title_text_short(
+                3,
+                Some("Brain"),
+                Some("d"),
+                Some("tm"),
+                None,
+                PaneStatus::Live,
+                None,
+                false
+            ),
+            "Brain · tm"
+        );
+        assert_eq!(
+            live(Some("n")),
+            title_text(
+                3,
+                Some("Brain"),
+                Some("LocalLLMLab"),
+                Some("tm"),
+                Some("本地部署LLM"),
+                PaneStatus::Live,
+                Some("n"),
+                false
+            ),
+            "带提示的标题原样"
+        );
+    }
+
+    /// 条一路变窄:先是状态段缩写(`M 43%`)而标题仍完整,然后标题缩短,最后状态段才消失;
+    /// 且「完整 → 缩写 → 隐藏」只会单向走,不会窄了反而又出现全称。
+    /// 自证会变红:把 `show()` 里的 `Form::Short` 分支换成恒画全称。
+    #[test]
+    fn a_narrowing_title_bar_shortens_the_stats_then_the_title_then_hides_the_stats() {
+        let full_title = "3 · Brain · 本地部署LLM · LocalLLMLab";
+        let (mut saw_short_stats_with_full_title, mut saw_short_title_with_short_stats) =
+            (false, false);
+        let mut seen_full_stats_after_losing_them = false;
+        let mut lost_full_stats = false;
+        let mut hidden_stats = false;
+        for w in (200..=1500).rev().step_by(10) {
+            let (_, shapes) = narrowing_view(w);
+            let full_stats = text_color_of(&shapes, "内存 43%").is_some();
+            let short_stats = text_color_of(&shapes, "M 43%").is_some();
+            let full = text_color_of(&shapes, full_title).is_some();
+            let short = text_color_of(&shapes, "Brain · 本地部署LLM").is_some();
+            if full_stats && lost_full_stats {
+                seen_full_stats_after_losing_them = true;
+            }
+            if !full_stats {
+                lost_full_stats = true;
+            }
+            saw_short_stats_with_full_title |= short_stats && full;
+            saw_short_title_with_short_stats |= short_stats && short;
+            hidden_stats |= !full_stats && !short_stats;
+        }
+        assert!(
+            saw_short_stats_with_full_title,
+            "没出现「状态缩写、标题完整」这一档"
+        );
+        assert!(
+            saw_short_title_with_short_stats,
+            "没出现「状态缩写、标题缩短」这一档"
+        );
+        assert!(hidden_stats, "最窄时状态段应让位");
+        assert!(!seen_full_stats_after_losing_them, "变窄后全称又冒出来了");
+    }
+
+    /// 降级之后鼠标停在标题条上,弹出完整标题 + 完整状态段;宽条(没降级)不弹。
+    /// 自证会变红:删掉 `show()` 里 `d.clone().on_hover_text(..)` 与标题 `Label` 上的 `on_hover_text`。
+    #[test]
+    fn hovering_a_degraded_title_bar_shows_everything_in_full() {
+        let run = |w: u32| -> Vec<egui::Shape> {
+            let views = [TitleView {
+                geom: geom_with_title_width(1, w),
+                index: 3,
+                project: Some("本地部署LLM"),
+                project_icon: None,
+                host: Some("Brain"),
+                status: PaneStatus::Live,
+                focused: true,
+                appearance: None,
+                cwd_leaf: Some("LocalLLMLab".to_string()),
+                tmux: None,
+                notice: None,
+                drawer: false,
+                stats: wide_stats(),
+                ports: Some(("CDP:9222".into(), "h".into())),
+                attention: false,
+                win_menu: crate::win_link::WinMenu::Hidden,
+                phone: crate::phone_link::PhoneMenu::Hidden,
+            }];
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            let t = crate::theme::MULLION_DARK;
+            let pos = egui::pos2(60.0, 10.0);
+            let mut shapes = Vec::new();
+            for i in 0..4 {
+                let input = egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    time: Some(i as f64),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    show(ctx, &t, &views);
+                });
+                shapes = out.shapes.into_iter().map(|cs| cs.shape).collect();
+            }
+            shapes
+        };
+        let tip = "3 · Brain · 本地部署LLM · LocalLLMLab\n内存 43% · 磁盘 95% · JP\nCDP:9222";
+        let narrow = run(300);
+        assert!(
+            text_color_of(&narrow, tip).is_some(),
+            "窄条悬停没弹出完整内容:{narrow:?}"
+        );
+        let wide = run(1500);
+        assert!(text_color_of(&wide, tip).is_none(), "没降级不该弹");
+    }
+
+    /// v0.1.162 实机(DPI 1.5、窄条、Windows 与手机两个连接图标都在):状态段整段消失,「CPU、国家都没了」。
+    /// 现在状态缩写优先留着,标题用缩短形态(`LLY · Mullion`)。
+    /// (第 5 档本身的临界点由 `node_stats::tests::the_title_bar_degrades_in_the_agreed_order` 钉。)
+    #[test]
+    fn at_high_dpi_on_a_narrow_bar_the_short_stats_survive_and_the_title_shortens() {
+        let views = [TitleView {
+            geom: geom_with_title_width(1, 600),
+            index: 2,
+            project: Some("Mullion"),
+            project_icon: None,
+            host: Some("LLY"),
+            status: PaneStatus::Live,
+            focused: true,
+            appearance: None,
+            cwd_leaf: Some("Mullion".to_string()),
+            tmux: None,
+            notice: None,
+            drawer: false,
+            stats: wide_stats(),
+            ports: None,
+            attention: false,
+            win_menu: crate::win_link::WinMenu::Start,
+            phone: crate::phone_link::PhoneMenu::Idle,
+        }];
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let t = crate::theme::MULLION_DARK;
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(Default::default(), |ctx| {
+                show(ctx, &t, &views);
+            });
+            shapes = out.shapes.into_iter().map(|cs| cs.shape).collect();
+        }
+        assert!(
+            text_color_of(&shapes, "M 43%").is_some(),
+            "状态缩写不见了:{shapes:?}"
+        );
+        assert!(
+            text_color_of(&shapes, "LLY · Mullion").is_some(),
+            "标题没缩短"
+        );
+        assert!(
+            text_color_of(&shapes, "2 · LLY").is_none(),
+            "标题仍是完整形态"
+        );
+    }
+
     /// F298:点国家那格报 `refresh_node`,不串到 × / 换节点。
     ///
     /// F323:国家格悬停时文字提亮到 `fg_strong`,常态保持传入的状态色。
@@ -2661,7 +3009,10 @@ mod tests {
             index: 1,
             project: None,
             project_icon: None,
-            host: Some("dev@a-very-long-hostname-that-eats-the-whole-row-by-itself"),
+            // 连缩短形态(去掉序号与目录名,只剩 主机 · tmux)也装不下,才轮到省略号。
+            host: Some(
+                "dev@a-very-long-hostname-that-eats-the-whole-row-by-itself-and-then-keeps-going-for-quite-a-while-longer-than-any-bar-could-hold-at-all",
+            ),
             status: PaneStatus::Live,
             focused: true,
             appearance: None,
@@ -3885,12 +4236,13 @@ mod tests {
         assert!(bar.contains_rect(link), "图标凹槽越出标题条:{link:?}");
     }
 
-    /// F403:四格徽标要有按钮那么高 —— 实心方块按线条图标的 INSET 收边只剩 6px 一点,
-    /// 实机看不清(用户实报「太小了」)。
+    /// F403:四格徽标高 = `WIN_GLYPH_H` —— 按线条图标的 INSET 收边只剩 6px 一点
+    /// (用户实报「太小了」);撑满按钮又比邻居大一圈(2026-12-09 实机截图)。
     ///
-    /// 自证会变红:`link_icon` 里把徽标改回直接画进按钮 rect(`shapes(rect, ..)`)。
+    /// 自证会变红:`link_icon` 里把徽标改回直接画进按钮 rect(`shapes(rect, ..)`),
+    /// 或改回撑满 BUTTON_SIZE。
     #[test]
-    fn the_windows_logo_is_as_tall_as_a_button() {
+    fn the_windows_logo_is_as_tall_as_the_swap_arrows() {
         let v = win_view(crate::win_link::WinMenu::Start);
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.0);
@@ -3924,7 +4276,7 @@ mod tests {
         pts.retain(|p| icon.contains(*p));
         let logo = egui::Rect::from_points(&pts);
         assert!(
-            logo.height() >= BUTTON_SIZE - 1.0 && icon.contains_rect(logo),
+            (logo.height() - WIN_GLYPH_H).abs() < 0.5 && icon.contains_rect(logo),
             "徽标 {logo:?} 太小或越出图标框 {icon:?}"
         );
     }
@@ -4010,6 +4362,113 @@ mod tests {
         v.phone = phone;
         v.win_menu = win;
         [v]
+    }
+
+    /// 手机机身高 = `PHONE_GLYPH_H`、且是竖长的 —— 按 INSET 收边画只剩 3×6px 一条
+    /// (2026-12-09 实机截图看不清)。
+    ///
+    /// 自证会变红:`phone_icon` 里改回 `shapes(glyph_rect, ..)`。
+    #[test]
+    fn the_phone_glyph_is_tall_enough_to_read() {
+        let v = phone_view(
+            crate::phone_link::PhoneMenu::Idle,
+            crate::win_link::WinMenu::Hidden,
+        );
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut out = None;
+        for i in 0..3 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(i as f64),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, &crate::theme::MULLION_DARK, &v);
+                },
+            ));
+        }
+        let icon = ctx.read_response(phone_icon_id(PaneId(1))).unwrap().rect;
+        fn walk(s: &egui::Shape, acc: &mut Vec<egui::Pos2>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, acc)),
+                egui::Shape::Path(p) => acc.extend(p.points.iter().copied()),
+                egui::Shape::LineSegment { points, .. } => acc.extend(points.iter().copied()),
+                _ => {}
+            }
+        }
+        let mut pts = Vec::new();
+        out.unwrap()
+            .shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, &mut pts));
+        pts.retain(|p| icon.contains(*p));
+        let body = egui::Rect::from_points(&pts);
+        assert!(
+            (body.height() - PHONE_GLYPH_H).abs() < 0.5
+                && body.width() < body.height()
+                && body.width() > body.height() * 0.5
+                && icon.contains_rect(body),
+            "机身 {body:?} 尺寸不对或越出图标框 {icon:?}"
+        );
+    }
+
+    /// 已开启/已连接 = 图标格铺实心底(accent;手机告警为 warn)—— 只换前景色时与凹槽底差异
+    /// 太小,实机看不出开没开(2026-12-09 用户实报)。未开启不铺。
+    ///
+    /// 自证会变红:`link_icon` / `phone_icon` 里删掉 `on` 那支的 `rect_filled`。
+    #[test]
+    fn an_open_link_icon_sits_on_a_solid_accent_block() {
+        use crate::phone_link::PhoneMenu;
+        use crate::win_link::WinMenu;
+        let t = crate::theme::MULLION_DARK;
+        let filled_under = |views: &[TitleView<'static>; 1], id: egui::Id, fill: egui::Color32| {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.0);
+            let mut out = None;
+            for i in 0..3 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        time: Some(i as f64),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show(ctx, &t, views);
+                    },
+                ));
+            }
+            let icon = ctx.read_response(id).unwrap().rect;
+            fn walk(s: &egui::Shape, f: egui::Color32, acc: &mut Vec<egui::Rect>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, f, acc)),
+                    egui::Shape::Rect(r) if r.fill == f => acc.push(r.rect),
+                    _ => {}
+                }
+            }
+            let mut rs = Vec::new();
+            out.unwrap()
+                .shapes
+                .iter()
+                .for_each(|c| walk(&c.shape, fill, &mut rs));
+            rs.contains(&icon)
+        };
+        let accent = theme::c32(t.accent);
+        let win = win_icon_id(PaneId(1));
+        assert!(
+            filled_under(&win_view(WinMenu::Close), win, accent),
+            "Windows 已开启没铺底"
+        );
+        assert!(
+            !filled_under(&win_view(WinMenu::Start), win, accent),
+            "未开启不该铺底"
+        );
+        let ph = phone_icon_id(PaneId(1));
+        let v = phone_view(PhoneMenu::Connected("X".into()), WinMenu::Hidden);
+        assert!(filled_under(&v, ph, accent), "手机已连接没铺底");
+        let v = phone_view(PhoneMenu::Warn("w".into()), WinMenu::Hidden);
+        assert!(filled_under(&v, ph, theme::c32(t.warn)), "手机告警没铺底");
+        let v = phone_view(PhoneMenu::Idle, WinMenu::Hidden);
+        assert!(!filled_under(&v, ph, accent), "未连接不该铺底");
     }
 
     /// 点下去做什么由形态决定。

@@ -349,6 +349,11 @@ pub fn show(
     out
 }
 
+/// 「内置默认」那一项的文案:带上实际字体族名,否则用户看不出现在用的是哪一款。
+fn default_label() -> String {
+    format!("{}(内置默认)", crate::text::DEFAULT_FONT_FAMILY)
+}
+
 /// 外观分节:字体族下拉 + 手填 + 字号滑块 + 主题(置灰)。
 fn appearance(
     ui: &mut egui::Ui,
@@ -362,10 +367,7 @@ fn appearance(
     form::grid(ui, "settings_appearance", |ui| {
         ui.label("字体");
         let w = field_w(avail, FIELD_W_M, 0.0);
-        let current = draft
-            .family
-            .clone()
-            .unwrap_or_else(|| "(内置默认)".to_string());
+        let current = draft.family.clone().unwrap_or_else(default_label);
         egui::ComboBox::from_id_salt("settings_font_family")
             .width(w)
             .selected_text(current)
@@ -373,7 +375,7 @@ fn appearance(
                 // 第一条永远是「内置默认」——用户改坏之后要有一条回得去的路,
                 // 而「把输入框清空」这种回退方式没人猜得到。
                 if ui
-                    .selectable_label(draft.family.is_none(), "(内置默认)")
+                    .selectable_label(draft.family.is_none(), default_label())
                     .clicked()
                 {
                     draft.family = None;
@@ -397,7 +399,11 @@ fn appearance(
         ui.end_row();
 
         ui.label("手填族名");
-        let resp = ui.add(egui::TextEdit::singleline(&mut draft.typed).desired_width(w));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut draft.typed)
+                .desired_width(w)
+                .hint_text(theme::hint_text(t, crate::text::DEFAULT_FONT_FAMILY)),
+        );
         // **失焦或回车才生效**,不是每敲一个字母就换一次字体:打到一半的
         // 「Casc」匹配不上,cosmic-text 会静默回退到默认字体,看起来像字体
         // 在闪(设计 §3 那条「不静默」的另一面)。
@@ -647,18 +653,18 @@ fn security(
         ui.end_row();
 
         ui.label("新主密码");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.new_password)
-                .password(true)
-                .desired_width(w),
+        super::password_field::add(
+            ui,
+            egui::TextEdit::singleline(&mut draft.new_password).password(true),
+            w,
         );
         ui.end_row();
 
         ui.label("确认");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.confirm_password)
-                .password(true)
-                .desired_width(w),
+        super::password_field::add(
+            ui,
+            egui::TextEdit::singleline(&mut draft.confirm_password).password(true),
+            w,
         );
         ui.end_row();
 
@@ -814,15 +820,15 @@ fn cloud(
         ui.end_row();
 
         ui.label("Access Key Secret");
-        if ui
-            .add_enabled(
-                ready,
-                egui::TextEdit::singleline(&mut draft.cloud_secret_new)
-                    .password(true)
-                    .desired_width(w)
-                    .hint_text("留空 = 不改"),
-            )
-            .changed()
+        if super::password_field::add_enabled(
+            ui,
+            ready,
+            egui::TextEdit::singleline(&mut draft.cloud_secret_new)
+                .password(true)
+                .hint_text("留空 = 不改"),
+            w,
+        )
+        .changed()
         {
             *out = SettingsOut::Preview;
         }
@@ -831,29 +837,28 @@ fn cloud(
         // F283:备份口令,两遍确认。与主密码彻底分开(设计 D7:不提供
         // 「用主密码当备份口令」的快捷项,加了等于把耦合请回来一半)。
         ui.label("备份口令");
-        if ui
-            .add_enabled(
-                ready,
-                egui::TextEdit::singleline(&mut draft.cloud_pass_new)
-                    .password(true)
-                    .desired_width(w)
-                    .hint_text("留空 = 不改"),
-            )
-            .changed()
+        if super::password_field::add_enabled(
+            ui,
+            ready,
+            egui::TextEdit::singleline(&mut draft.cloud_pass_new)
+                .password(true)
+                .hint_text("留空 = 不改"),
+            w,
+        )
+        .changed()
         {
             *out = SettingsOut::Preview;
         }
         ui.end_row();
 
         ui.label("确认口令");
-        if ui
-            .add_enabled(
-                ready,
-                egui::TextEdit::singleline(&mut draft.cloud_pass_confirm)
-                    .password(true)
-                    .desired_width(w),
-            )
-            .changed()
+        if super::password_field::add_enabled(
+            ui,
+            ready,
+            egui::TextEdit::singleline(&mut draft.cloud_pass_confirm).password(true),
+            w,
+        )
+        .changed()
         {
             *out = SettingsOut::Preview;
         }

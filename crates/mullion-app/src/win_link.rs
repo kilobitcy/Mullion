@@ -482,20 +482,10 @@ pub fn status_cell_text(open: usize, opening: usize) -> Option<String> {
     }
 }
 
-/// 开启成功后给用户复制的 CLAUDE.md 文字(不自动写)。通用文案,不含端口/用户名。
+/// 开启成功后自动复制到剪贴板、并在右下角卡片里展示的提示文字。通用文案,不含端口/用户名。
+/// 用户指定只要开头一句(2026-12-09)。
 pub fn claude_md_snippet() -> &'static str {
-    "## Windows 执行权(win)\n\
-     本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。连接由 Mullion 在用户开启后临时建立,\
-     断线或用户关闭后即失效,不会自动恢复;失败时请告知用户重新开启,不要自行重试开启。\n\
-     - `win run <powershell 命令>`:在 Windows 上执行命令\n\
-     - `win shot [PID]`:截屏(全部显示器,或某进程主窗口),PNG 写到 stdout\n\
-     - `win windows`:列出有主窗口的进程(PID、标题)\n\
-     - `win launch <exe> [参数串] [目录]`:在用户桌面上起程序,返回 PID\n\
-     - `win close <PID>`:关闭该进程的主窗口\n\
-     - `win get <远端路径> <本地路径>`:从 Windows 取文件\n\
-     - `win put <本地路径> <远端路径>`:向 Windows 放文件\n\
-     每次 `win` 调用都要重新握手:多条独立命令请写成一段脚本,一次 `win run` 执行;\
-     输出可能很长的命令自己过滤(如用 `Select-Object -Last` 只取末尾若干行)。\n"
+    "## Windows 执行权(win)\n本节点可通过 `~/.local/bin/win` 操作用户的 Windows 机器。\n"
 }
 
 #[cfg(test)]
@@ -970,10 +960,7 @@ mod tests {
     #[test]
     fn claude_md_snippet_is_generic() {
         let s = claude_md_snippet();
-        assert!(s.contains("~/.local/bin/win") && s.contains("不会自动恢复"));
-        for cmd in ["run", "shot", "windows", "launch", "close", "get", "put"] {
-            assert!(s.contains(&format!("`win {cmd}")), "{cmd}");
-        }
+        assert!(s.contains("Windows 执行权(win)") && s.contains("`~/.local/bin/win`"));
         assert!(!s.chars().any(|c| c.is_ascii_digit()), "不得含端口号");
         assert!(!s.contains('@'), "不得含用户名@主机");
     }

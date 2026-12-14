@@ -2709,6 +2709,9 @@ pub struct App {
     adb_poll_at: Option<Instant>,
     /// F391:查询在途 —— 在途时不再发、也不排唤醒(结果事件会唤醒事件循环)。
     adb_poll_inflight: bool,
+    /// F391:用户点了「连接手机」、隧道已起,等设备首次报 Connected 时出卡片 + 自动复制提示。
+    /// `(会话, 隧道节点侧端口)`;最后一次点击为准。断开时清。
+    phone_announce: Option<(SessionId, u16)>,
     /// F368:库打开后自动拉起的队列。`None` = 没打开过库 / CLI 直连 /
     /// 多开时锁被别的实例抢走。
     tunnel_autostart: Option<crate::tunnels::Autostart>,
@@ -3644,6 +3647,7 @@ impl App {
             adb_starting: Default::default(),
             adb_poll_at: None,
             adb_poll_inflight: false,
+            phone_announce: None,
             tunnel_autostart: None,
             tunnel_autostart_lock: None,
             started_at_secs: mullion_store::now_secs(),
@@ -4841,6 +4845,10 @@ impl App {
             if self.adb_device.take().is_some() {
                 self.request_ui_redraw();
             }
+            // 卡片说「已连接」,隧道没了就是谎话。
+            if self.ui.phone_link_card.take().is_some() {
+                self.request_ui_redraw();
+            }
             return;
         }
         let due = !self.adb_poll_inflight
@@ -4875,10 +4883,31 @@ impl App {
         self.adb_poll_at = Some(Instant::now());
         // 隧道已停就不留结果(那一刻的 `tick_adb_poll` 也会清,这里防在途结果回填)。
         let r = self.adb_tunnel_running().then_some(r);
+        // 不只认跃迁:别的会话的手机隧道已在跑时,设备一直是 Connected,没有跃迁可等。
+        if let Some(Ok(mullion_adb::DeviceStatus::Connected(model))) = &r {
+            self.announce_phone(model);
+        }
         if r != self.adb_device {
             self.adb_device = r;
             self.request_ui_redraw();
         }
+    }
+
+    /// F391:用户点开的手机连接首次报 Connected —— 提示文字自动进剪贴板,右下角出卡片。
+    /// 只认用户点出来的那次(`phone_announce`),自动启动/设备重插不覆盖用户剪贴板。
+    fn announce_phone(&mut self, model: &str) {
+        let Some((sid, port)) = self.phone_announce.take() else {
+            return;
+        };
+        let text = crate::phone_link::claude_md_snippet(port, model);
+        self.clipboard.set(&text);
+        self.ui
+            .set_toast(crate::ui::toast::Kind::Ok, "手机已连接,提示已复制到剪贴板");
+        self.ui.phone_link_card = Some(crate::ui::PhoneLinkCard {
+            sid,
+            title: format!("手机已连接:{model}"),
+            text,
+        });
     }
 
     /// F391:点「开启」——先确保本机 adb server 在跑,结果走 `AdbServerReady`。
@@ -4909,8 +4938,8 @@ impl App {
             self.ui.set_error("库未打开".into());
             return;
         };
-        let id = match crate::phone_link::adb_record_of(store.tunnels(), sid) {
-            Some(r) => r.id,
+        let (id, port) = match crate::phone_link::adb_record_of(store.tunnels(), sid) {
+            Some(r) => (r.id, r.listen_port),
             None => {
                 let port = crate::phone_link::pick_port(store.tunnels(), sid);
                 let id = store.add_tunnel(mullion_store::TunnelDraft {
@@ -4925,17 +4954,29 @@ impl App {
                     self.ui.set_error(format!("保存隧道失败:{e}"));
                     return;
                 }
-                id
+                (id, port)
             }
         };
-        if let Err(e) = self.start_tunnel(id, crate::tunnels::StartMode::Manual) {
-            self.ui.set_error(e);
+        match self.start_tunnel(id, crate::tunnels::StartMode::Manual) {
+            Ok(_) => self.phone_announce = Some((sid, port)),
+            Err(e) => self.ui.set_error(e),
         }
     }
 
     /// F391:点「停止」——取消在途的 `ensure_server`,并停掉该会话运行中的手机隧道。
     fn phone_stop(&mut self, sid: SessionId) {
         self.adb_starting.remove(&sid);
+        if self.phone_announce.is_some_and(|(s, _)| s == sid) {
+            self.phone_announce = None;
+        }
+        if self
+            .ui
+            .phone_link_card
+            .as_ref()
+            .is_some_and(|c| c.sid == sid)
+        {
+            self.ui.phone_link_card = None;
+        }
         let id = self
             .store
             .as_ref()
@@ -14368,9 +14409,13 @@ impl App {
                 Act::Succeed { port } => {
                     let label = self.win_open.remove(node).map(|r| r.label);
                     self.win_links.set_open(node, port);
-                    self.ui
-                        .set_toast(crate::ui::toast::Kind::Ok, "Windows 连接已开启");
-                    // 卡片比 toast 久:附可复制的 CLAUDE.md 文字入口(非模态)。
+                    // 提示文字自动进剪贴板(用户要求,2026-12-09);卡片再展示一份可复制的。
+                    self.clipboard.set(crate::win_link::claude_md_snippet());
+                    self.ui.set_toast(
+                        crate::ui::toast::Kind::Ok,
+                        "Windows 连接已开启,提示已复制到剪贴板",
+                    );
+                    // 卡片比 toast 久:右下角展示提示文字(非模态)。
                     self.ui.win_link_card = Some(format!(
                         "Windows 连接已开启:{}",
                         label.as_deref().unwrap_or(node)
@@ -18014,6 +18059,14 @@ impl ApplicationHandler<UserEvent> for App {
                                 self.ui.set_toast(crate::ui::toast::Kind::Ok, "已复制");
                                 mark_ui_dirty!(self.ui_dirty);
                             }
+                            // F391:手机卡片的复制钮。
+                            if actions.phone_link_card_copy {
+                                if let Some(c) = self.ui.phone_link_card.as_ref() {
+                                    self.clipboard.set(&c.text);
+                                }
+                                self.ui.set_toast(crate::ui::toast::Kind::Ok, "已复制");
+                                mark_ui_dirty!(self.ui_dirty);
+                            }
                             // F83 标题条开关:改的是行数,下一帧 compute_geoms
                             // 算出新 grid,再由 apply_geometry 发 window_change。
                             if self.ui.toggle_title_bars {
@@ -20952,6 +21005,7 @@ fn has_real_action(a: &crate::ui::UiActions) -> bool {
         || a.win_menu_pane.is_some()
         || a.phone_pane.is_some()
         || a.win_link_card_copy
+        || a.phone_link_card_copy
         || a.swap_panes.is_some()
         || a.history.is_some()
         || a.pack.is_some()
@@ -29747,6 +29801,63 @@ mod tests {
             !modal_enum.to_lowercase().contains("card"),
             "成功卡片必须非模态(T8):开启要等几十秒,模态会吞用户在终端里打的字"
         );
+    }
+
+    /// 2026-12-09 用户要求:Windows 连接开启成功即把提示文字写进剪贴板(不等点「复制」)。
+    ///
+    /// 自证会变红:删掉 Succeed 臂里的 `self.clipboard.set(..)`。
+    #[test]
+    fn a_successful_win_link_copies_the_prompt_right_away() {
+        let src = strip_comments(prod_src());
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        let drive = body_of(&src, "fn drive_win_open(");
+        let succeed = squash(arm_of(drive, "Act::Succeed { port }"));
+        assert!(
+            succeed.contains("self.clipboard.set(crate::win_link::claude_md_snippet());"),
+            "开启成功没自动复制提示"
+        );
+    }
+
+    /// F391 手机卡片全部接线:设备报 Connected 时出卡片并自动复制(只认用户点出来的那次);
+    /// 开启成功才登记待播报;断开 / 隧道没了收卡片;复制钮有人收且登记 `has_real_action`。
+    ///
+    /// 自证会变红:删 `accept_adb_devices` 里的 `announce_phone(`;删 `announce_phone` 里的
+    /// `phone_announce.take()` 或 `clipboard.set(`;删 `on_adb_server_ready` 里的登记;
+    /// 删 `phone_stop` / `tick_adb_poll` 里的收卡片;删复制段或 `has_real_action` 登记。
+    #[test]
+    fn the_phone_link_card_is_wired_end_to_end() {
+        let src = strip_comments(prod_src());
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        assert!(
+            squash(body_of(&src, "fn accept_adb_devices(")).contains("self.announce_phone(model);")
+        );
+        let ann = squash(body_of(&src, "fn announce_phone("));
+        assert!(
+            ann.contains("self.phone_announce.take()"),
+            "不是一次性的:每次轮询都会覆盖剪贴板"
+        );
+        assert!(ann.contains("self.clipboard.set(&text);"), "没自动复制");
+        assert!(ann.contains("self.ui.phone_link_card=Some("), "没出卡片");
+        assert!(
+            squash(body_of(&src, "fn on_adb_server_ready("))
+                .contains("Ok(_)=>self.phone_announce=Some((sid,port))"),
+            "开启成功没登记待播报"
+        );
+        let stop = squash(body_of(&src, "fn phone_stop("));
+        assert!(
+            stop.contains("self.phone_announce=None;")
+                && stop.contains("self.ui.phone_link_card=None;")
+        );
+        assert!(
+            squash(body_of(&src, "fn tick_adb_poll(")).contains("self.ui.phone_link_card.take()"),
+            "隧道没了卡片还说已连接"
+        );
+        let all = squash(&src);
+        let at = all
+            .find("ifactions.phone_link_card_copy{")
+            .expect("复制意图没人收");
+        assert!(all[at..(at + 200).min(all.len())].contains("self.clipboard.set(&c.text);"));
+        assert!(squash(body_of(&src, "fn has_real_action(")).contains("a.phone_link_card_copy"));
     }
 
     /// F402-C3 Task 5:阶段提示只在文案变化时才设 toast(T3)。

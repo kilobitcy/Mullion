@@ -53,19 +53,28 @@ pub fn selfcheck_command() -> Vec<u8> {
     format!("\"$HOME/{WIN_REL}\" run 'Write-Output ok'").into_bytes()
 }
 
+/// 远端输出转文本:合法 UTF-8 原样用,否则按 GBK 解。中文 Windows 上 sshd/cmd/PowerShell
+/// 自己吐的报错是 GBK,`from_utf8_lossy` 会把它变成一串 `�` —— 用户看不出真正的错因。
+pub fn decode_remote(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
+    }
+}
+
 pub fn classify_exec(out: &ExecOutcome) -> SelfCheck {
     match out.exit_status {
         None => SelfCheck::Other("远端没有返回退出码".to_string()),
         Some(code) => crate::win_link::classify_selfcheck(
             code as i32,
             &String::from_utf8_lossy(&out.stdout),
-            &String::from_utf8_lossy(&out.stderr),
+            &decode_remote(&out.stderr),
         ),
     }
 }
 
 fn stderr_tail(out: &ExecOutcome) -> String {
-    let s = String::from_utf8_lossy(&out.stderr);
+    let s = decode_remote(&out.stderr);
     let s = s.trim();
     let skip = s.chars().count().saturating_sub(300);
     s.chars().skip(skip).collect()
@@ -135,6 +144,14 @@ pub async fn selfcheck(conn: &Arc<SshConnection>) -> SelfCheck {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gbk_stderr_from_chinese_windows_is_readable_not_replacement_chars() {
+        // "拒绝访问" 的 GBK 字节
+        let gbk = [0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA];
+        assert_eq!(super::decode_remote(&gbk), "拒绝访问");
+        assert_eq!(super::decode_remote("ok 中文".as_bytes()), "ok 中文");
+    }
+
     use super::*;
 
     fn s(v: Vec<u8>) -> String {

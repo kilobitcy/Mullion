@@ -65,7 +65,8 @@ pub enum Glyph {
     Tunnel,
     /// F402/F403:微软四格窗徽标(2×2 实心方块)。标记「这块 pane 的节点的 Windows 连接」。
     WinLink,
-    /// F391/F403:手机 —— 竖长外框 + 底部 home 键圆点。标记「把手机借给这块 pane 的节点」。
+    /// F391/F403:安卓机器人(实心剪影:半圆头 + 天线、机身、双臂、双腿)。标记「把手机借给这块 pane 的节点」。
+    /// 眼睛是「挖空」,底色只有调用方知道,由调用方按 `android_eyes` 补画。
     Phone,
     /// 箭头落进托盘:导入。
     Import,
@@ -87,6 +88,10 @@ pub enum Glyph {
     Gear,
     /// 两个分开的插头:断开。
     Unplug,
+    /// 眼睛:密码框「显示明文」开关(当前是遮住的)。自绘理由同 [`Glyph::Search`](T9)。
+    Eye,
+    /// 眼睛 + 斜杠:密码框「重新遮住」开关(当前是明文)。
+    EyeOff,
 }
 
 impl Glyph {
@@ -124,6 +129,8 @@ impl Glyph {
         Glyph::CloudUp,
         Glyph::Gear,
         Glyph::Unplug,
+        Glyph::Eye,
+        Glyph::EyeOff,
     ];
 }
 
@@ -146,6 +153,16 @@ pub fn spinner(rect: Rect, phase: f64, stroke: Stroke) -> Shape {
         })
         .collect();
     Shape::line(points, stroke)
+}
+
+/// 安卓机器人(`Glyph::Phone`)两只眼睛的圆心与半径,坐标系同 `shapes(rect, ..)`。
+/// 眼睛是在实心头上「挖」出来的,得用底色画,而底色只有调用方知道。
+pub fn android_eyes(rect: Rect) -> ([egui::Pos2; 2], f32) {
+    let side = rect.width().min(rect.height());
+    let c = rect.center();
+    let h = side * (0.5 - INSET);
+    let p = |x: f32, y: f32| pos2(c.x + h * x, c.y + h * y);
+    ([p(-0.27, -0.38), p(0.27, -0.38)], h * 0.11)
 }
 
 /// 把一个图标摊成 epaint 形状。纯函数,不碰 `Ui`。
@@ -366,7 +383,9 @@ pub fn shapes(rect: Rect, glyph: Glyph, stroke: Stroke) -> Vec<Shape> {
         | Glyph::PanelLeft
         | Glyph::CloudUp
         | Glyph::Gear
-        | Glyph::Unplug => menu_shapes(c, h, glyph, stroke),
+        | Glyph::Unplug
+        | Glyph::Eye
+        | Glyph::EyeOff => menu_shapes(c, h, glyph, stroke),
         Glyph::Search => {
             let r = h * 0.6;
             // 圆心往左上挪一点,给柄腾地方,整体视觉重心才落在框中间。
@@ -452,16 +471,32 @@ fn menu_shapes(c: egui::Pos2, h: f32, glyph: Glyph, stroke: Stroke) -> Vec<Shape
                 sq(g, g, b, b),
             ]
         }
-        Glyph::Phone => vec![
-            line(vec![
-                p(-0.55, -1.0),
-                p(0.55, -1.0),
-                p(0.55, 1.0),
-                p(-0.55, 1.0),
-                p(-0.55, -1.0),
-            ]),
-            Shape::circle_filled(p(0.0, 0.68), h * 0.09, stroke.color),
-        ],
+        // 安卓机器人实心剪影。头 = 圆心 (0,-0.15)、半径 0.6 的上半圆;天线根部落在头的弧上。
+        Glyph::Phone => {
+            let bar = |x0: f32, y0: f32, x1: f32, y1: f32| {
+                fill(vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)])
+            };
+            let mut head = arc(0.0, -0.15, 0.6, 180.0, 180.0);
+            head.dedup();
+            vec![
+                fill(head),
+                seg(p(-0.33, -0.65), p(-0.55, -1.0)),
+                seg(p(0.33, -0.65), p(0.55, -1.0)),
+                // 机身:底部两角切一刀当圆角。
+                fill(vec![
+                    p(-0.6, -0.05),
+                    p(0.6, -0.05),
+                    p(0.6, 0.48),
+                    p(0.48, 0.6),
+                    p(-0.48, 0.6),
+                    p(-0.6, 0.48),
+                ]),
+                bar(-0.95, -0.05, -0.72, 0.45),
+                bar(0.72, -0.05, 0.95, 0.45),
+                bar(-0.36, 0.6, -0.13, 1.0),
+                bar(0.13, 0.6, 0.36, 1.0),
+            ]
+        }
         Glyph::Import => vec![
             tray(),
             seg(p(0.0, -1.0), p(0.0, 0.5)),
@@ -555,6 +590,25 @@ fn menu_shapes(c: egui::Pos2, h: f32, glyph: Glyph, stroke: Stroke) -> Vec<Shape
             seg(p(1.0, 0.0), p(0.3, 0.0)),
             seg(p(0.3, -0.5), p(0.3, 0.5)),
         ],
+        Glyph::Eye | Glyph::EyeOff => {
+            // 杏仁形眼廓:上下两段圆弧在左右眼角相交,中间一个瞳孔。
+            let upper: Vec<_> = (0..=16)
+                .map(|i| {
+                    let x = -1.0 + 2.0 * i as f32 / 16.0;
+                    p(x, -0.6 * (1.0 - x * x))
+                })
+                .collect();
+            let lower: Vec<_> = upper.iter().map(|q| pos2(q.x, 2.0 * c.y - q.y)).collect();
+            let mut v = vec![
+                line(upper),
+                line(lower),
+                Shape::circle_stroke(c, h * 0.28, stroke),
+            ];
+            if glyph == Glyph::EyeOff {
+                v.push(seg(p(-0.8, 0.8), p(0.8, -0.8)));
+            }
+            v
+        }
         _ => unreachable!("menu_shapes 只画 F383 那批"),
     }
 }

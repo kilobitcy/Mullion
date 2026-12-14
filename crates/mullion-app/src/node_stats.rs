@@ -444,12 +444,108 @@ pub fn pieces(s: &Snapshot) -> Vec<Piece> {
     out
 }
 
-/// 窄条取舍:状态段宽 `stats_w`、标题全宽 `title_w`、可用 `avail`。
-/// 标题保底 `min(title_w, TITLE_RESERVE)`,剩下的放得下状态段才画 ——
-/// 状态段先于标题让位(用户确认的取舍:认 pane 靠标题)。
-pub const TITLE_RESERVE: f32 = 220.0;
-pub fn stats_fit(avail: f32, stats_w: f32, title_w: f32) -> bool {
-    avail - stats_w >= title_w.min(TITLE_RESERVE)
+/// 窄条上一段内容的显示档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Full,
+    Short,
+    Hidden,
+}
+
+/// 标题条各段在「完整 / 缩写」两种形态下的占宽(px,已含各自的内边距)。
+/// 没有的段两个宽度都填 0。
+#[derive(Debug, Clone, Copy)]
+pub struct Widths {
+    pub ports_full: f32,
+    pub ports_short: f32,
+    pub stats_full: f32,
+    pub stats_short: f32,
+    pub title_full: f32,
+    pub title_short: f32,
+}
+
+/// 窄条降级方案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarPlan {
+    pub ports: Form,
+    pub stats: Form,
+    /// 标题用缩短形态(去掉序号与目录名)。
+    pub title_short: bool,
+}
+
+/// 极窄时标题保底宽度(pt):状态段缩写还留着,标题给省略号截断也要留这么多。
+pub const SHORT_TITLE_RESERVE: f32 = 64.0;
+
+/// 窄条取舍(用户确认的顺序),`avail` 是按钮组之外剩下的宽度:
+/// 1. 全部完整;2. 状态段与端口缩写;3. 再把标题缩短(去序号和目录名);
+/// 4. 端口先让位;5. 状态缩写仍留着,标题(缩短形态)宁可被省略号截断也只保底
+///    [`SHORT_TITLE_RESERVE`];6. 状态段也让位,标题独占(整标题放不下就用缩短形态)。
+///
+/// 前四档都要求**整个标题放得下**。第 5 档是 v0.1.163 补的:实机 DPI 2.0 的窄条上
+/// 1~4 档都放不下,状态段整段消失,用户反馈「CPU、国家都没了」——状态信息比标题
+/// 尾巴更值得留(完整标题在悬停里)。
+pub fn bar_plan(avail: f32, w: &Widths) -> BarPlan {
+    let tiers = [
+        (Form::Full, Form::Full, false),
+        (Form::Short, Form::Short, false),
+        (Form::Short, Form::Short, true),
+        (Form::Hidden, Form::Short, true),
+    ];
+    for (ports, stats, title_short) in tiers {
+        let used = match ports {
+            Form::Full => w.ports_full,
+            Form::Short => w.ports_short,
+            Form::Hidden => 0.0,
+        } + match stats {
+            Form::Full => w.stats_full,
+            _ => w.stats_short,
+        } + if title_short {
+            w.title_short
+        } else {
+            w.title_full
+        };
+        if used <= avail {
+            return BarPlan {
+                ports,
+                stats,
+                title_short,
+            };
+        }
+    }
+    if w.stats_short > 0.0 && avail - w.stats_short >= w.title_short.min(SHORT_TITLE_RESERVE) {
+        return BarPlan {
+            ports: Form::Hidden,
+            stats: Form::Short,
+            title_short: true,
+        };
+    }
+    BarPlan {
+        ports: Form::Hidden,
+        stats: Form::Hidden,
+        title_short: w.title_full > avail,
+    }
+}
+
+/// 状态格的缩写:`CPU 9%` → `C 9%`、`内存 39%` → `M 39%`、`磁盘 59%` → `D 59%`。
+/// 国家格(`JP`)等不认识前缀的原样返回。
+pub fn short_text(text: &str) -> String {
+    for (long, short) in [("CPU ", "C "), ("内存 ", "M "), ("磁盘 ", "D ")] {
+        if let Some(rest) = text.strip_prefix(long) {
+            return format!("{short}{rest}");
+        }
+    }
+    text.to_string()
+}
+
+/// 端口格的缩写:`CDP:9222 +1` → `CDP +1`(去掉端口号,保留「还有 N 个」)。
+pub fn short_ports(text: &str) -> String {
+    let mut it = text.split_whitespace();
+    let head = it.next().unwrap_or("");
+    let head = head.split(':').next().unwrap_or(head);
+    std::iter::once(head)
+        .chain(it)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -697,17 +793,131 @@ mod tests {
         assert!(p[1].is_country);
     }
 
-    /// 窄条让位:放不下时状态段先让。三点:放得下 / 恰好 / 差一点。
-    /// 自证会变红:把 `>=` 改成 `>`(恰好那点翻转)。
+    fn widths() -> Widths {
+        Widths {
+            ports_full: 80.0,
+            ports_short: 40.0,
+            stats_full: 200.0,
+            stats_short: 120.0,
+            title_full: 300.0,
+            title_short: 150.0,
+        }
+    }
+
+    /// 五档依次降级:每个临界点各给「恰好」与「差一点」。
+    /// 自证会变红:把 `used <= avail` 改成 `<`,调换 tiers 顺序,或删掉第 5 档。
     #[test]
-    fn the_stats_segment_yields_before_the_title() {
-        assert!(stats_fit(600.0, 200.0, 300.0));
-        assert!(stats_fit(420.0, 200.0, 300.0), "恰好留够 220 保底");
-        assert!(!stats_fit(419.0, 200.0, 300.0));
-        assert!(
-            stats_fit(300.0, 200.0, 100.0),
-            "标题本身短于保底时按标题宽算"
+    fn the_title_bar_degrades_in_the_agreed_order() {
+        let w = widths();
+        let p = |a| bar_plan(a, &w);
+        assert_eq!(
+            p(580.0),
+            BarPlan {
+                ports: Form::Full,
+                stats: Form::Full,
+                title_short: false
+            }
         );
+        assert_eq!(
+            p(579.0),
+            BarPlan {
+                ports: Form::Short,
+                stats: Form::Short,
+                title_short: false
+            }
+        );
+        assert_eq!(
+            p(460.0),
+            BarPlan {
+                ports: Form::Short,
+                stats: Form::Short,
+                title_short: false
+            }
+        );
+        assert_eq!(
+            p(459.0),
+            BarPlan {
+                ports: Form::Short,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        assert_eq!(
+            p(310.0),
+            BarPlan {
+                ports: Form::Short,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        assert_eq!(
+            p(309.0),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        assert_eq!(
+            p(270.0),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        // 第 5 档:状态缩写还留着,标题只保底 SHORT_TITLE_RESERVE(64)。
+        assert_eq!(
+            p(269.0),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        assert_eq!(
+            p(184.0),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Short,
+                title_short: true
+            }
+        );
+        // 再窄状态段才让位;标题放不下完整形态就用缩短形态。
+        assert_eq!(
+            p(183.0),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Hidden,
+                title_short: true
+            }
+        );
+        let no_stats = Widths {
+            stats_short: 0.0,
+            stats_full: 0.0,
+            ..w
+        };
+        assert_eq!(
+            bar_plan(100.0, &no_stats),
+            BarPlan {
+                ports: Form::Hidden,
+                stats: Form::Hidden,
+                title_short: true
+            },
+            "没有状态段时不走第 5 档"
+        );
+    }
+
+    /// 缩写:状态格取首字母,端口去掉端口号但保留「+N」,国家格不动。
+    #[test]
+    fn short_forms_keep_the_numbers_and_drop_the_words() {
+        assert_eq!(short_text("CPU 9%"), "C 9%");
+        assert_eq!(short_text("内存 39%"), "M 39%");
+        assert_eq!(short_text("磁盘 59%"), "D 59%");
+        assert_eq!(short_text("JP"), "JP");
+        assert_eq!(short_text("内存 --"), "M --");
+        assert_eq!(short_ports("CDP:9222"), "CDP");
+        assert_eq!(short_ports("CDP:9222 +1"), "CDP +1");
     }
 
     /// 在本机 `sh` 里真跑一遍 `country_command()`:假 HOME 放一份 `.bashrc`,

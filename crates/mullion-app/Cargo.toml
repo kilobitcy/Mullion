@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 # 架构不变量:app 是唯一允许知道 core/term/ssh/store 的地方。依赖方向 app → {core, term, ssh, store}。
 [dependencies]
+# 远端(中文 Windows)报错是 GBK,见 win_run::decode_remote。
+encoding_rs = "0.8"
 mullion-core = { path = "../mullion-core" }
 mullion-term = { path = "../mullion-term" }
 mullion-ssh = { path = "../mullion-ssh" }
