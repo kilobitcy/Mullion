@@ -982,6 +982,46 @@ mod tests {
         assert_eq!(p.tunnels_moved, vec![TunnelId(4)]);
     }
 
+    /// 去重判据是「类型 + 监听端口 + 目标」三者完全相同(设计 §4):同端口同类型但
+    /// **目标不同**的不能删(删了就丢一条用户配的转发),要改挂过去,撞端口由 F414
+    /// 摘要的 PortClash 行提示;目标相同才去重。
+    ///
+    /// 自证会变红:把 twin 判据里的 `kt.kind == at.kind` 换成只比 kind 的种类。
+    #[test]
+    fn same_port_same_kind_is_deduped_only_when_the_target_is_also_the_same() {
+        let s = pair();
+        // 保留方 1:本机 9222 -> 127.0.0.1:9222
+        // 被并入方 8:本机 9222 -> 目标端口 9223(不同目标)与 9222(同目标)各一条,
+        // 后者监听端口错开以免两条互相抢。
+        let tunnels = [
+            local_tunnel(1, 1, 9222, 9222),
+            local_tunnel(2, 8, 9222, 9223),
+        ];
+        let t = Tables {
+            sessions: &s,
+            groups: &[],
+            tunnels: &tunnels,
+            projects: &[],
+        };
+        let p = do_plan(&t).unwrap();
+        assert!(p.tunnels_deduped.is_empty(), "目标不同却被当成重复删掉了");
+        assert_eq!(p.tunnels_moved, vec![TunnelId(2)]);
+
+        let tunnels = [
+            local_tunnel(1, 1, 9222, 9222),
+            local_tunnel(2, 8, 9222, 9222),
+        ];
+        let t = Tables {
+            sessions: &s,
+            groups: &[],
+            tunnels: &tunnels,
+            projects: &[],
+        };
+        let p = do_plan(&t).unwrap();
+        assert_eq!(p.tunnels_deduped, vec![TunnelId(2)]);
+        assert!(p.tunnels_moved.is_empty());
+    }
+
     /// 被去重掉的那份如果开着「自动启动」,保留下来的那份要接过来 ——
     /// 否则合并之后某条隧道不再自动起,而且没人告诉用户。
     #[test]

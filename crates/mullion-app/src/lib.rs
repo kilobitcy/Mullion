@@ -31,6 +31,7 @@ pub mod icon_res;
 pub mod input;
 pub mod localtime;
 pub mod logx;
+pub mod merge_flow;
 pub mod node_stats;
 pub mod pane;
 pub mod paste_files;

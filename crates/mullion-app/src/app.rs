@@ -3270,6 +3270,11 @@ enum Modal {
     ///
     /// **不进 `touched_store`**:队列在内存里,不碰会话库。
     AdbAsk,
+    /// F414:合并两条会话前的确认框。回车 = 取消、合并钮不可聚焦,但空格/Tab 仍会
+    /// 落到上面的框里 —— 不算模态的话按键既漏给远端 shell、又可能误操作(T8)。
+    ///
+    /// 确认后的施加在 `touched_store` 之前(会改会话库),见 `finish_merge`。
+    MergeConfirm,
 }
 
 impl Modal {
@@ -3303,6 +3308,7 @@ impl Modal {
         Modal::HostSshdConsent,
         Modal::WinLinkConfirm,
         Modal::AdbAsk,
+        Modal::MergeConfirm,
     ];
 }
 
@@ -3348,6 +3354,7 @@ const DISMISS_ORDER: &[Modal] = &[
 /// - `HostSshdConsent`(F401):同 `Paste`,走 `egui::Modal` 自带的遮罩点击。
 /// - `WinLinkConfirm`(F402):同 `HostSshdConsent`。
 /// - `AdbAsk`(F390):同 `HostSshdConsent`;遮罩点击与 Esc 一样 = 拒绝(安全侧)。
+/// - `MergeConfirm`(F414):同 `HostSshdConsent`;遮罩点击与 Esc 一样 = 取消。
 ///
 /// **这张表只作文档与完备性对照**(见下面
 /// `every_dialog_is_either_in_the_dismiss_order_or_explicitly_exempt`),
@@ -3359,6 +3366,7 @@ const DISMISS_EXEMPT: &[Modal] = &[
     Modal::HostSshdConsent,
     Modal::WinLinkConfirm,
     Modal::AdbAsk,
+    Modal::MergeConfirm,
     Modal::Unlock,
     Modal::HostKey,
     Modal::Editor,
@@ -3443,6 +3451,8 @@ fn draft_baseline_is_in_vault(m: Modal) -> bool {
         Modal::WinLinkConfirm => false,
         // F390:同上,队列只在内存里。
         Modal::AdbAsk => false,
+        // F414:确认框没有草稿,合并施加前才碰库。
+        Modal::MergeConfirm => false,
         // F46-a:迁移包弹窗里只有一串口令,库里的表跟它没有任何对应关系
         // (导入那一刻是整份替换磁盘文件,内存里的库根本不参与)。
         Modal::Pack => false,
@@ -3492,6 +3502,7 @@ fn dismiss_areas(ui: &crate::ui::UiState, m: Modal) -> Option<Vec<egui::Id>> {
         Modal::HostSshdConsent
         | Modal::WinLinkConfirm
         | Modal::AdbAsk
+        | Modal::MergeConfirm
         | Modal::Unlock
         | Modal::HostKey
         | Modal::Editor
@@ -5806,6 +5817,8 @@ impl App {
             Modal::WinLinkConfirm => self.ui.win_link_confirm.is_some(),
             // F390:见 `Modal::AdbAsk` 的说明(T8)。
             Modal::AdbAsk => !self.ui.adb_ask.is_empty(),
+            // F414:见 `Modal::MergeConfirm` 的说明(T8)。
+            Modal::MergeConfirm => self.ui.merge_confirm.is_some(),
         })
     }
 
@@ -5859,6 +5872,8 @@ impl App {
             Modal::WinLinkConfirm => false,
             // F390:同上,在 `DISMISS_EXEMPT` 里,没有草稿。
             Modal::AdbAsk => false,
+            // F414:同上。
+            Modal::MergeConfirm => false,
             // 分组管理器唯一的草稿就是那个「新建分组」输入框。
             Modal::GroupManager => !self.ui.group_name_buf.trim().is_empty(),
             Modal::TabProps => self.ui.tab_props.as_ref().is_some_and(|d| {
@@ -6005,6 +6020,7 @@ impl App {
             Modal::HostSshdConsent
             | Modal::WinLinkConfirm
             | Modal::AdbAsk
+            | Modal::MergeConfirm
             | Modal::Unlock
             | Modal::HostKey
             | Modal::Editor
@@ -9059,6 +9075,239 @@ impl App {
             .and_then(|s| s.list().iter().find(|r| r.id == id))
             .filter(|r| !r.routes.is_empty())
             .map(|r| (r.connection.host.clone(), r.connection.port))
+    }
+
+    /// F414:本实例此刻在用的会话与文件端点。每一路都交给纯函数 `LocalUse::collect`。
+    fn merge_local_use(&self) -> crate::merge_flow::LocalUse {
+        let mut tab_sessions = Vec::new();
+        let mut restored = Vec::new();
+        let mut files = Vec::new();
+        for tab in self.tabs.iter() {
+            match &tab.content {
+                TabContent::Terminal(t) => {
+                    tab_sessions.extend(t.ws.hosts.iter().map(|h| h.session_id));
+                }
+                // 叶子级也要收:分屏里各叶子可以连不同会话,只收标签级会漏。
+                TabContent::Restored(r) => {
+                    restored.extend(crate::merge_flow::restored_tab_sessions(
+                        r.session_id,
+                        &r.tree,
+                    ));
+                }
+                TabContent::Files(f) => files.push(f.connected_to.clone()),
+            }
+        }
+        let records = self.store.as_ref().map_or(&[][..], |s| s.tunnels());
+        let running: Vec<SessionId> = self
+            .tunnels
+            .snapshot()
+            .into_iter()
+            .filter(|(_, st)| !matches!(st, mullion_ssh::tunnel::TunnelState::Stopped))
+            .filter_map(|(id, _)| records.iter().find(|r| r.id == id).map(|r| r.session_id))
+            .collect();
+        crate::merge_flow::LocalUse::collect(
+            tab_sessions,
+            restored,
+            self.dials.iter().map(|d| d.session_id),
+            running,
+            files,
+        )
+    }
+
+    /// F414:别的**存活**实例的现场,以及它们在跑的隧道所挂的会话(`Failed` 不算:
+    /// 端口多半已放开)。读盘,只在算候选/确认合并时调,不是每帧(T3)。
+    /// `None` = 找不到配置目录,那就没法安全判断,调用方当作「不能合并」。
+    fn merge_others(
+        &self,
+    ) -> Option<(
+        Vec<mullion_store::HistoryEntry>,
+        std::collections::BTreeSet<SessionId>,
+    )> {
+        let dir = crate::shell::store::config_dir()?;
+        let now = mullion_store::now_secs();
+        let entries = mullion_store::list_records(&dir, now)
+            .into_iter()
+            .filter(|e| e.alive && e.id != self.instance_id)
+            .collect();
+        let records = self.store.as_ref().map_or(&[][..], |s| s.tunnels());
+        let sessions = mullion_store::read_other_tunnels(&dir, &self.instance_id, now)
+            .iter()
+            .filter(|o| o.state != mullion_store::RemoteTunnelState::Failed)
+            .filter_map(|o| {
+                records
+                    .iter()
+                    .find(|r| r.id == o.tunnel)
+                    .map(|r| r.session_id)
+            })
+            .collect();
+        Some((entries, sessions))
+    }
+
+    /// F414:按 `(host, port)` 查 known_hosts 里的主机指纹。持有 `Arc` 的拷贝,
+    /// 所以调用方可以同时可变借用 `self.store`。
+    fn merge_fingerprints(&self) -> impl Fn(&str, u16) -> Option<String> {
+        let known = self.known_hosts.clone();
+        move |host, port| {
+            let id = mullion_ssh::known_hosts::host_key_id(host, port);
+            let known = known.lock().ok()?;
+            Some(known.get(&id)?.fingerprint.clone())
+        }
+    }
+
+    /// F414:候选列表。灰显的候选带原因(`preview_merge` 拒绝或本实例/他实例在用)。
+    fn compute_merge_candidates(&mut self, absorb: SessionId) {
+        // 判定前先按盘重读:别的窗口可能刚改过。有未落盘改动时它本就不读。
+        if let Some(store) = self.store.as_mut() {
+            store.refresh_from_disk();
+        }
+        let local = self.merge_local_use();
+        let others = self.merge_others();
+        let fp = self.merge_fingerprints();
+        let now = now_rfc3339();
+        let cands = match (self.store.as_ref(), others) {
+            (Some(store), Some((entries, tunnel_sessions))) => {
+                let busy =
+                    store.list().iter().find(|s| s.id == absorb).and_then(|r| {
+                        crate::merge_flow::in_use(r, &local, &entries, &tunnel_sessions)
+                    });
+                crate::merge_flow::candidates(absorb, store.list(), &fp, &|keep| {
+                    if let Some(why) = busy {
+                        return Err(why.to_string());
+                    }
+                    store
+                        .preview_merge(keep, absorb, &fp, &now)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            }
+            _ => Vec::new(),
+        };
+        self.ui.merge_cands = Some((absorb, cands));
+    }
+
+    /// F414:准入 = `preview_merge` 通过 **且** 被并入方没有在用。出确认页前与确认后
+    /// 各算一次:弹窗开着的这段时间里,用户可能又连上了它。
+    fn merge_gate(
+        &mut self,
+        keep: SessionId,
+        absorb: SessionId,
+    ) -> Result<mullion_store::MergePlan, String> {
+        self.store
+            .as_mut()
+            .ok_or("会话库没打开")?
+            .refresh_from_disk();
+        let store = self.store.as_ref().ok_or("会话库没打开")?;
+        let (entries, tunnel_sessions) = self.merge_others().ok_or("找不到本机配置目录")?;
+        let fp = self.merge_fingerprints();
+        let plan = store
+            .preview_merge(keep, absorb, &fp, &now_rfc3339())
+            .map_err(|e| e.to_string())?;
+        if let Some(why) = crate::merge_flow::in_use(
+            &plan.absorbed,
+            &self.merge_local_use(),
+            &entries,
+            &tunnel_sessions,
+        ) {
+            return Err(why.to_string());
+        }
+        Ok(plan)
+    }
+
+    /// F414:点了候选 → 生成确认页(不动库)。
+    fn begin_merge(&mut self, absorb: SessionId, keep: SessionId) {
+        self.ui.merge_cands = None;
+        let plan = match self.merge_gate(keep, absorb) {
+            Ok(p) => p,
+            Err(why) => {
+                self.ui.set_error(format!("不能合并:{why}"));
+                return;
+            }
+        };
+        let (Some(store), Some(dir)) = (self.store.as_ref(), crate::shell::store::config_dir())
+        else {
+            return;
+        };
+        let fp = self.merge_fingerprints();
+        let fingerprint = plan
+            .merged
+            .all_routes()
+            .first()
+            .and_then(|r| fp(&r.host, r.port))
+            .unwrap_or_default();
+        let summary = crate::merge_flow::summary(
+            &plan,
+            store.list(),
+            store.groups(),
+            store.tunnels(),
+            &fingerprint,
+            &crate::merge_flow::backup_dir(&dir, &now_compact()),
+        );
+        self.ui.merge_confirm_reply = None;
+        self.ui.merge_confirm = Some(crate::ui::merge_confirm::View {
+            keep,
+            absorb,
+            title: format!(
+                "把〈{}〉并入〈{}〉",
+                plan.absorbed.identity.name, plan.merged.identity.name
+            ),
+            summary,
+        });
+    }
+
+    /// F414:用户在确认页点了「合并」。占用与预览都**重算**(弹窗开着时可能变了),
+    /// 再交给 `merge_flow::execute`(备份 → 合并 → 比对 → 落盘 → 改布局,失败回滚)。
+    fn finish_merge(&mut self, v: &crate::ui::merge_confirm::View) {
+        let Some(dir) = crate::shell::store::config_dir() else {
+            self.ui.set_error("找不到本机配置目录,没有合并".into());
+            return;
+        };
+        let plan = match self.merge_gate(v.keep, v.absorb) {
+            Ok(p) => p,
+            Err(why) => {
+                self.ui.set_error(format!("没有合并:{why}"));
+                return;
+            }
+        };
+        let (keep_name, absorb_name) = (
+            plan.merged.identity.name.clone(),
+            plan.absorbed.identity.name.clone(),
+        );
+        let fp = self.merge_fingerprints();
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        match crate::merge_flow::execute(
+            &dir,
+            store,
+            &plan,
+            &v.summary,
+            &fp,
+            &now_rfc3339(),
+            &now_compact(),
+            &self.instance_id,
+            &crate::merge_flow::node_key_of,
+        ) {
+            Ok(done) => {
+                // 会话管理器正选着被吸收的那条:它没了,改选保留方。
+                if self.ui.editor_id == Some(v.absorb) {
+                    self.ui.pending_switch =
+                        Some(crate::ui::session_manager::SwitchTarget::Session(v.keep));
+                }
+                self.ui.set_toast(
+                    crate::ui::toast::Kind::Ok,
+                    format!(
+                        "已把〈{absorb_name}〉并入〈{keep_name}〉,备份在 {}{}",
+                        done.backup.display(),
+                        if done.layout_skipped {
+                            ";旧布局文件无法解析,未改写"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+            Err(e) => self.ui.set_error(format!("合并失败:{e}")),
+        }
     }
 
     /// F230:这个标签当前连的那台机器在 `known_hosts` 里的指纹。
@@ -18444,12 +18693,15 @@ impl ApplicationHandler<UserEvent> for App {
                     || self.ui.project_intent.is_some()
                     // F229:克隆会新增一行会话,外观缓存必须跟着重算 ——
                     // 漏掉的话新行画的是默认色/默认图标。
-                    || self.ui.clone_request.is_some();
+                    || self.ui.clone_request.is_some()
+                    // F414:确认合并 = 会话与隧道(改挂/去重)都变了,外观缓存要重算。
+                    || self.ui.merge_confirm_reply == Some(true);
                 if self.ui.delete_request.is_some()
                     || self.ui.save_request.is_some()
                     || self.ui.move_to_group.is_some()
                     || self.ui.reorder_request.is_some()
                     || self.ui.clone_request.is_some()
+                    || self.ui.merge_confirm_reply == Some(true)
                 {
                     // keyring/TOML 是同步 IO,在事件回调里可能阻塞(Windows 凭据管理器
                     // 偶发几百 ms),打点让看门狗能指认。
@@ -18701,6 +18953,24 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                     }
+                }
+                // F414:合并入口。候选只在子菜单展开且缓存对不上时算一次(T3),
+                // 点候选先出确认页,确认后才动库。
+                if let Some(id) = self.ui.merge_cands_wanted.take() {
+                    self.compute_merge_candidates(id);
+                    mark_ui_dirty!(self.ui_dirty);
+                }
+                if let Some((absorb, keep)) = self.ui.merge_request.take() {
+                    self.begin_merge(absorb, keep);
+                    mark_ui_dirty!(self.ui_dirty);
+                }
+                if let Some(ok) = self.ui.merge_confirm_reply.take() {
+                    if let Some(v) = self.ui.merge_confirm.take() {
+                        if ok {
+                            self.finish_merge(&v);
+                        }
+                    }
+                    mark_ui_dirty!(self.ui_dirty);
                 }
                 // F268:右键「克隆」。深拷贝在 store 层(`Vault::clone_tunnel`),
                 // 这里只落盘、报结果、把新那条选中并把缓冲换成它 —— 克隆出来
@@ -24754,6 +25024,10 @@ mod tests {
                     Modal::ALL.contains(&Modal::AdbAsk),
                     "AdbAsk 没登记进 Modal::ALL(T8/F390)"
                 ),
+                Modal::MergeConfirm => assert!(
+                    Modal::ALL.contains(&Modal::MergeConfirm),
+                    "MergeConfirm 没登记进 Modal::ALL(T8/F414)"
+                ),
                 Modal::Settings => assert!(
                     Modal::ALL.contains(&Modal::Settings),
                     "Settings 没登记进 Modal::ALL(T8)"
@@ -24865,6 +25139,7 @@ mod tests {
             Modal::HostSshdConsent,
             Modal::WinLinkConfirm,
             Modal::AdbAsk,
+            Modal::MergeConfirm,
         ] {
             check(m);
         }
@@ -25004,6 +25279,7 @@ mod tests {
                 Modal::HostSshdConsent
                 | Modal::WinLinkConfirm
                 | Modal::AdbAsk
+                | Modal::MergeConfirm
                 | Modal::Unlock
                 | Modal::HostKey
                 | Modal::Editor
@@ -25060,6 +25336,7 @@ mod tests {
             Modal::HostSshdConsent,
             Modal::WinLinkConfirm,
             Modal::AdbAsk,
+            Modal::MergeConfirm,
             Modal::Unlock,
             Modal::HostKey,
             Modal::Editor,
@@ -25074,6 +25351,39 @@ mod tests {
             assert!(DISMISS_EXEMPT.contains(&m), "{m:?} 应该豁免");
         }
         assert_eq!(DISMISS_EXEMPT.len(), want.len());
+    }
+
+    /// F414:合并有两道准入——出确认页前、点「合并」之后——都得走同一个
+    /// `merge_gate`(`preview_merge` + `in_use`),而且 `in_use` 看的是**本实例**
+    /// 的标签/拨号/隧道。确认页开着的这段时间用户可能又连上了被并入方,
+    /// 只在出页前判一次等于放行。
+    ///
+    /// 自证会变红:把 `finish_merge` 里的 `self.merge_gate(` 换成直接用 `v.keep` 去
+    /// `execute`;或把 `merge_gate` 里的 `in_use(` 删掉。
+    #[test]
+    fn merge_is_gated_again_after_confirm_and_the_gate_checks_local_use() {
+        let src = include_str!("app.rs");
+        let body_of = |sig: &str| -> String {
+            let at = src.find(sig).unwrap_or_else(|| panic!("找不到 {sig}"));
+            let rest = &src[at..];
+            let end = rest.find("\n    }\n").expect("函数没有结尾");
+            rest[..end].to_string()
+        };
+        let finish = body_of("fn finish_merge(");
+        let begin = body_of("fn begin_merge(");
+        let gate = body_of("fn merge_gate(");
+        assert!(finish.contains("self.merge_gate("), "确认后没有重新准入");
+        assert!(begin.contains("self.merge_gate("), "出确认页前没有准入");
+        assert!(
+            finish.find("self.merge_gate(") < finish.find("merge_flow::execute("),
+            "准入必须在执行之前"
+        );
+        assert!(gate.contains("merge_flow::in_use("), "准入没判占用");
+        assert!(
+            gate.contains("self.merge_local_use()"),
+            "准入没采本实例的占用"
+        );
+        assert!(gate.contains("preview_merge("), "准入没过预览");
     }
 
     /// F239:会话管理器有三套独立的跨帧编辑缓冲(会话/凭据/隧道),

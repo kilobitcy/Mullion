@@ -947,6 +947,40 @@ fn row(ui: &mut Ui, ui_state: &mut UiState, pending_delete_rendered: &mut bool, 
             ui_state.clone_request = Some(rec.id);
             ui.close_menu();
         }
+        // F414:把这一条并进另一条(这一条被吸收、之后消失)。候选要读 known_hosts 与
+        // 他实例的状态文件,不能每帧算:子菜单体展开时才写请求,app 帧后填缓存。
+        ui.menu_button("合并到…", |ui| {
+            ui_state.merge_menu_seen = true;
+            let mut pick = None;
+            match &ui_state.merge_cands {
+                Some((src, cands)) if *src == rec.id => {
+                    if cands.is_empty() {
+                        ui.label(theme::hint_text(
+                            t,
+                            "没有可并入的会话(须同一凭据或同一台机器)",
+                        ));
+                    }
+                    for c in cands {
+                        let resp = ui.add_enabled(c.refusal.is_none(), egui::Button::new(&c.name));
+                        let resp = match &c.refusal {
+                            Some(why) => resp.on_disabled_hover_text(why),
+                            None => resp,
+                        };
+                        if resp.clicked() {
+                            pick = Some(c.id);
+                        }
+                    }
+                }
+                _ => {
+                    ui_state.merge_cands_wanted = Some(rec.id);
+                    ui.label(theme::hint_text(t, "正在检查…"));
+                }
+            }
+            if let Some(keep) = pick {
+                ui_state.merge_request = Some((rec.id, keep));
+                ui.close_menu();
+            }
+        });
         if ui.button("删除").clicked() {
             ui_state.pending_delete = Some(rec.id);
             ui.close_menu();
@@ -2220,6 +2254,139 @@ mod tests {
             ui_state.pending_delete.is_none(),
             "克隆不该顺带把这一行推进删除确认"
         );
+    }
+
+    /// F414:右键「合并到…」。展开子菜单只写「要候选」的请求(候选由 app 帧后算,
+    /// T3:不在每帧里读盘);缓存里有候选后,点某个候选写下 `(被并入方, 保留方)`;
+    /// 灰显的候选点不动。
+    ///
+    /// 自证会变红:把 `ui_state.merge_request = Some((rec.id, keep));` 删掉。
+    #[test]
+    fn right_click_merge_submenu_requests_candidates_then_picks_one() {
+        let t = crate::theme::MULLION_DARK;
+        let sessions = vec![rec(1, "session-merge-src", "192.0.2.11", &[])];
+        let mut ui_state = UiState::default();
+        let ctx = egui::Context::default();
+        let run = |ctx: &egui::Context, ui_state: &mut UiState, input: egui::RawInput| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        &t,
+                        ui_state,
+                        &sessions,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &crate::ui::badge::AppearanceCache::default(),
+                        mullion_store::Protocol::Ssh,
+                    );
+                });
+            })
+        };
+        let click = |button, pos, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = run(&ctx, &mut ui_state, egui::RawInput::default());
+        let out = run(&ctx, &mut ui_state, egui::RawInput::default());
+        let row_pos = find_text_pos(&out.shapes, "session-merge-src").expect("行应已画出");
+        let at = egui::pos2(row_pos.x - 20.0, row_pos.y + 15.0);
+        let _ = run(
+            &ctx,
+            &mut ui_state,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    click(egui::PointerButton::Secondary, at, true),
+                    click(egui::PointerButton::Secondary, at, false),
+                ],
+                ..Default::default()
+            },
+        );
+        let out = run(&ctx, &mut ui_state, egui::RawInput::default());
+        let y = |label: &str| {
+            find_text_pos(&out.shapes, label)
+                .unwrap_or_else(|| panic!("菜单里应有「{label}」"))
+                .y
+        };
+        assert!(
+            y("克隆") < y("合并到…") && y("合并到…") < y("删除"),
+            "「合并到…」应在「克隆」与「删除」之间"
+        );
+
+        // 展开子菜单:只写请求,不直接要求合并。
+        let m = find_text_pos(&out.shapes, "合并到…").unwrap();
+        let _ = run(
+            &ctx,
+            &mut ui_state,
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(m),
+                    click(egui::PointerButton::Primary, m, true),
+                    click(egui::PointerButton::Primary, m, false),
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run(&ctx, &mut ui_state, egui::RawInput::default());
+        assert_eq!(
+            ui_state.merge_cands_wanted,
+            Some(SessionId(1)),
+            "展开子菜单没有请求候选"
+        );
+        assert!(ui_state.merge_menu_seen, "子菜单体跑过却没标记 seen");
+        assert!(ui_state.merge_request.is_none());
+
+        // app 填好缓存后:一条可选、一条灰显。
+        ui_state.merge_cands_wanted = None;
+        ui_state.merge_cands = Some((
+            SessionId(1),
+            vec![
+                crate::merge_flow::Candidate {
+                    id: SessionId(7),
+                    name: "cand-ok".into(),
+                    refusal: None,
+                },
+                crate::merge_flow::Candidate {
+                    id: SessionId(8),
+                    name: "cand-busy".into(),
+                    refusal: Some("在用".into()),
+                },
+            ],
+        ));
+        let _ = run(&ctx, &mut ui_state, egui::RawInput::default());
+        let out = run(&ctx, &mut ui_state, egui::RawInput::default());
+        assert!(
+            ui_state.merge_cands_wanted.is_none(),
+            "缓存命中后不该再请求"
+        );
+        for (label, want) in [
+            ("cand-busy", None),
+            ("cand-ok", Some((SessionId(1), SessionId(7)))),
+        ] {
+            // 点在这一行的**正中**:禁用的按钮不感知点击,命中测试会把靠边的点
+            // 让给半径内的邻居,贴着文字左上角点会误点到上面那行。
+            let p = find_text_pos(&out.shapes, label)
+                .unwrap_or_else(|| panic!("子菜单里应有 {label}"))
+                + egui::vec2(8.0, 7.0);
+            let _ = run(
+                &ctx,
+                &mut ui_state,
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(p),
+                        click(egui::PointerButton::Primary, p, true),
+                        click(egui::PointerButton::Primary, p, false),
+                    ],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(ui_state.merge_request, want, "{label}");
+        }
     }
 
     /// 复核指出的边界洞:「旧目标 X 这一帧没渲染」+「同一帧内另一行 Z 被

@@ -422,6 +422,32 @@ impl Vault {
         self.sync_from_disk_if_untouched();
     }
 
+    /// F414:丢弃内存里没落盘的改动,强制按盘上那份重读。
+    ///
+    /// `refresh_from_disk` 在手上有未落盘改动时一律不读(导入多条会话的保护);
+    /// 合并预览后发现数据变了、或落盘后回滚了文件,都要「放弃手上这份」,
+    /// 那条保护恰好挡路。返回 `false` = 盘上的会话或密文读不出来,内存整体原样保留(仍算有改动)。
+    pub fn discard_unsaved(&mut self) -> bool {
+        let Ok(mine) = self.sessions_toml() else {
+            return false;
+        };
+        // 密文读不了就整体不动:重读会话却保留合并后的密文,下一次 save 会写出不一致的库。
+        if self.read_secrets().is_err() {
+            return false;
+        }
+        let (old_synced, old_disk) = (self.synced_toml.clone(), self.disk_toml.clone());
+        // 把「手上有改动」的判据与「盘上变过」的判据都抹平,再走同一条重读路径。
+        self.synced_toml = mine;
+        self.disk_toml.clear();
+        self.sync_from_disk_if_untouched();
+        if self.disk_toml.is_empty() {
+            self.synced_toml = old_synced;
+            self.disk_toml = old_disk;
+            return false;
+        }
+        true
+    }
+
     /// F189:把重读期间攒下的说明取走(取完就清)。app 拿去写日志 ——
     /// 这类事件必须留痕:用户看到的现象是「我明明收藏过」,而没有这行日志
     /// 就没法把它和「另一个实例覆盖了」对上。
@@ -3652,6 +3678,46 @@ port = 7891
         );
     }
 
+    /// F414:密文读不了时 `discard_unsaved` 必须整体不动(返回 false),
+    /// 不能出现「会话回到盘上、密文还是合并后的」这种不一致。
+    #[test]
+    fn discard_unsaved_leaves_memory_untouched_when_secrets_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        v.add(draft(), "2026-09-09T00:00:00Z");
+        v.save().unwrap();
+        v.add(draft(), "2026-09-09T00:00:01Z");
+        let before = v.sessions_toml().unwrap();
+        fs::write(v.secrets_path(), b"not a secrets file").unwrap();
+        // 盘上的 sessions.toml 也变一下,否则重读什么都不会发生。
+        let mut text = fs::read_to_string(v.sessions_path()).unwrap();
+        text.push('\n');
+        fs::write(v.sessions_path(), text).unwrap();
+        assert!(!v.discard_unsaved());
+        assert_eq!(v.sessions_toml().unwrap(), before, "内存必须原样保留");
+        assert_eq!(v.list().len(), 2);
+    }
+
+    /// F414:`discard_unsaved` 丢掉内存里没落盘的改动、回到盘上那份;
+    /// 普通 `refresh_from_disk` 在这种情况下什么都不做(那正是它要的保护)。
+    #[test]
+    fn discard_unsaved_drops_pending_changes_but_refresh_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let id = v.add(draft(), "2026-09-09T00:00:00Z");
+        v.save().unwrap();
+        let on_disk = v.get(id).unwrap().identity.name.clone();
+        v.add(draft(), "2026-09-09T00:00:01Z");
+        assert_eq!(v.list().len(), 2);
+        v.refresh_from_disk();
+        assert_eq!(v.list().len(), 2, "refresh 不该丢未落盘的改动");
+        assert!(v.discard_unsaved());
+        assert_eq!(v.list().len(), 1);
+        assert_eq!(v.get(id).unwrap().identity.name, on_disk);
+        // 丢弃之后库是「干净」的:别的实例随后写的东西能被读到。
+        assert!(v.sessions_toml().unwrap() == fs::read_to_string(v.sessions_path()).unwrap());
+    }
+
     /// F244:读路径重读的**用户可见结果** —— A 实例新建的项目,B 这边刷一下
     /// 就看得见,不用先去写点什么。
     ///
@@ -3751,8 +3817,9 @@ port = 7891
     fn every_mutating_entry_point_reloads_before_it_writes() {
         // `save` 自己就是落盘那一步 —— 它前面不该再读(读了等于把要写的
         // 东西丢掉);它在结尾对齐两个基准。`take_reload_notes` 动的是
-        // 「重读时留下的说明」这本账,不是库的内容。
-        const EXEMPT: &[&str] = &["save", "take_reload_notes"];
+        // 「重读时留下的说明」这本账,不是库的内容。`discard_unsaved`(F414)
+        // 本身就是无条件重读,前面再套一层「没改动才读」没有意义。
+        const EXEMPT: &[&str] = &["save", "take_reload_notes", "discard_unsaved"];
         let src = include_str!("vault.rs");
         let (prod, _) = src
             .split_once("\n#[cfg(test)]\nmod tests {")

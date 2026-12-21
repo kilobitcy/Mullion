@@ -22,6 +22,7 @@ pub mod import_dialog;
 pub mod launcher;
 pub mod link_card;
 pub mod memo_popup;
+pub mod merge_confirm;
 pub mod metrics;
 pub mod overwrite_alert;
 pub mod pack_dialog;
@@ -213,6 +214,19 @@ pub struct UiState {
     /// `EditorBuffer` 里的凭据字段恒为空,新 id 没有 `existing` 可 merge,
     /// 静默产出一份没有密码的会话(见 `Vault::clone_session` 的文档)。
     pub clone_request: Option<SessionId>,
+    /// F414:右键「合并到…」子菜单展开时的候选请求。子菜单体每帧都会跑,而候选要读
+    /// known_hosts、他实例的现场与隧道状态文件(T3:不能每帧扫),所以 UI 只在缓存
+    /// 对不上时写这个请求,`app.rs` 在帧后算好填进 `merge_cands`。
+    pub merge_cands_wanted: Option<SessionId>,
+    /// F414:子菜单体这一帧跑过。`app.rs` 帧后据此清缓存:没跑 = 菜单已收起。
+    pub merge_menu_seen: bool,
+    /// F414:`(被并入方, 候选)`。随菜单收起、会话管理器关闭清掉。
+    pub merge_cands: Option<(SessionId, Vec<crate::merge_flow::Candidate>)>,
+    /// F414:用户点了某个候选:`(被并入方, 保留方)`。app 据此生成确认页。
+    pub merge_request: Option<(SessionId, SessionId)>,
+    /// F414:合并确认页(`Some` = 开着)。
+    pub merge_confirm: Option<merge_confirm::View>,
+    pub merge_confirm_reply: Option<bool>,
     /// F121:左栏拖拽排序的结论。同 `move_to_group`:UI 只写意图,
     /// `app.rs` 才碰 store。
     pub reorder_request: Option<session_manager::reorder::ReorderIntent>,
@@ -629,6 +643,10 @@ impl UiState {
     pub fn close_session_manager(&mut self) {
         self.session_manager_open = false;
         self.pending_delete = None;
+        // F414:候选缓存跟着菜单走,窗口关了就不留。
+        self.merge_cands = None;
+        self.merge_cands_wanted = None;
+        self.merge_menu_seen = false;
         self.probe = crate::ui::session_manager::ProbeState::Idle;
         // `probe_form` 揣着三个明文凭据字段的表单副本(见字段文档注释),
         // 窗口一关,编辑这件事就结束了,不该让它继续留在内存里。
@@ -1346,6 +1364,23 @@ pub fn build_ui(
     // F402:开启 Windows 连接的危险确认。同为模态,画在 F401 之后。
     if let Some((_, _, subject)) = ui_state.win_link_confirm.clone() {
         win_link_confirm::show(ctx, &subject, &mut ui_state.win_link_confirm_reply);
+    }
+    // F414:「合并到…」子菜单这一帧没展开(体没跑)= 菜单已收起,候选缓存作废。
+    // 在**构建界面**这一处判,而不是 app 的施加点:后者每次重绘都跑,包括没重建
+    // 界面的那些,会把还开着的菜单的缓存误清掉,变成每次重绘都重算。
+    if !ui_state.merge_menu_seen {
+        ui_state.merge_cands = None;
+    }
+    ui_state.merge_menu_seen = false;
+    // F414:合并确认。模态,画在会话管理器之后(它是从那里发起的)。
+    if let Some(v) = ui_state.merge_confirm.as_ref() {
+        merge_confirm::show(
+            ctx,
+            t,
+            &v.title,
+            &v.summary,
+            &mut ui_state.merge_confirm_reply,
+        );
     }
     // F390:手机通道询问。模态,画在 F402 之后(最晚画 = 盖在最上面)。
     if let Some(p) = ui_state.adb_ask.front() {

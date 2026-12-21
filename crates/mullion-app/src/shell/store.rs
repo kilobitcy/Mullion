@@ -200,6 +200,40 @@ impl SessionStore {
         }
     }
 
+    /// F414:合并预览。只读,不改库。
+    pub fn preview_merge(
+        &self,
+        keep: SessionId,
+        absorb: SessionId,
+        fingerprint_of: &dyn Fn(&str, u16) -> Option<String>,
+        now_rfc3339: &str,
+    ) -> Result<mullion_store::MergePlan, mullion_store::MergeRefusal> {
+        self.vault
+            .preview_merge(keep, absorb, fingerprint_of, now_rfc3339)
+    }
+
+    /// F414:把 `absorb` 并进 `keep`。只改内存,落盘另调 [`Self::save`]。
+    pub fn merge_sessions(
+        &mut self,
+        keep: SessionId,
+        absorb: SessionId,
+        fingerprint_of: &dyn Fn(&str, u16) -> Option<String>,
+        now_rfc3339: &str,
+    ) -> Result<mullion_store::MergePlan, mullion_store::MergeRefusal> {
+        self.vault
+            .merge_sessions(keep, absorb, fingerprint_of, now_rfc3339)
+    }
+
+    /// F414:丢弃内存里未落盘的改动并按盘上重读(合并中止/回滚后用)。
+    /// 返回 `false` = 盘上读不出来,内存原样保留。
+    pub fn discard_unsaved(&mut self) -> bool {
+        let ok = self.vault.discard_unsaved();
+        for note in self.vault.take_reload_notes() {
+            log::warn!(target: "mullion", "会话库:{note}");
+        }
+        ok
+    }
+
     /// F189:把会话编辑器里那张书签表整份写回去。见 `Vault::set_bookmarks`
     /// —— 只有用户**真的动过**那张表时才该调。
     pub fn set_bookmarks(
