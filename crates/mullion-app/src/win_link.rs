@@ -16,6 +16,21 @@ pub fn node_key(user: &str, host: &str, port: u16) -> String {
     )
 }
 
+/// F411:节点键的统一入口。**多线路设备锚定到库里第 1 条线路的地址**:同一台机器
+/// 经直连或经跳板到达,最终一跳地址不同,却必须是同一个节点,故有 `anchor` 时
+/// 取 `node_key(user, anchor)`;单线路与快速连接(无 anchor)按实连地址认,
+/// 已有授权与隐藏隧道 id 不变。
+///
+/// **不用会话 id**:`Vault::add` 取 `max+1`,删掉 id 最大的会话再新建会复用 id,
+/// 而 F402 的本机确认只增不删 —— 按 id 认的话,新建的另一台机器会继承旧确认、
+/// 跳过风险确认框。地址锚点与 F411 之前的语义一致,不引入新的复用面。
+pub fn node_key_for(anchor: Option<(&str, u16)>, user: &str, host: &str, port: u16) -> String {
+    match anchor {
+        Some((h, p)) => node_key(user, h, p),
+        None => node_key(user, host, port),
+    }
+}
+
 /// 写进 Windows 授权文件的每节点标记后缀:`mullion-win:<8 位十六进制>`。
 pub fn node_tag(node_key: &str) -> String {
     format!("{:08x}", fnv1a64(node_key) & 0xffff_ffff)
@@ -490,6 +505,39 @@ pub fn claude_md_snippet() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// F411:多线路设备经不同线路连上,最终一跳地址不同,但必须是**同一个节点**——
+    /// 否则一台机器两个隐藏隧道、两套授权标记(设计 §5)。无 anchor 保持旧键。
+    #[test]
+    fn a_multi_route_device_is_one_node_whichever_route_it_came_through() {
+        let a = node_key_for(Some(("10.0.0.5", 22)), "u", "10.0.0.5", 22);
+        let b = node_key_for(Some(("10.0.0.5", 22)), "u", "203.0.113.5", 2222);
+        assert_eq!(a, b, "同一 anchor、不同实连地址 → 同键");
+        assert_ne!(
+            a,
+            node_key_for(Some(("10.0.0.6", 22)), "u", "10.0.0.5", 22),
+            "不同 anchor → 不同键"
+        );
+        assert_eq!(
+            a,
+            node_key("u", "10.0.0.5", 22),
+            "anchor 键即第 1 条线路旧键"
+        );
+        assert_eq!(
+            node_key_for(None, "u", "h", 22),
+            node_key("u", "h", 22),
+            "无 anchor 按实连地址"
+        );
+    }
+
+    /// 安全:键里不含会话 id。id 会被复用(`Vault::add` 取 max+1,删最大者再建同 id),
+    /// 而 F402 确认只增不删;键含 id 则新机器会继承旧确认、跳过风险确认框。
+    #[test]
+    fn the_node_key_never_embeds_a_reusable_session_id() {
+        let k = node_key_for(Some(("a.example", 22)), "u", "x", 1);
+        assert!(!k.contains("device:"), "{k}");
+        assert_eq!(k, "u@a.example:22");
+    }
+
     use super::*;
 
     const GOOD: &str =

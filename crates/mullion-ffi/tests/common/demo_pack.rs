@@ -46,6 +46,8 @@ fn session(id: u64, name: &str, jump: &[u64], auth: Auth) -> SessionRecord {
         automation: AutomationPrefs::default(),
         sftp: SftpPrefs::default(),
         last_connected_at: None,
+        route_label: None,
+        routes: Vec::new(),
     }
 }
 
@@ -154,6 +156,50 @@ pub fn open_pack(addrs: &[(String, u16)]) -> String {
             (i.to_string(), e)
         })
         .collect();
+    let plain = toml::to_string_pretty(&secrets).unwrap();
+    let blob = mullion_store::seal_secrets(plain.as_bytes(), DEMO_PASSWORD).unwrap();
+    pack_text(
+        vec![
+            (
+                "sessions.toml",
+                toml::to_string_pretty(&f).unwrap().into_bytes(),
+            ),
+            ("known_hosts.toml", Vec::new()),
+        ],
+        &blob,
+    )
+}
+
+/// F411:一台设备、多条线路依次指向 `addrs`(其余同 [`open_pack`])。
+pub fn open_pack_one_device(addrs: &[(String, u16)]) -> String {
+    let mut f = sessions_file();
+    let mut s = f.session[0].clone();
+    s.id = SessionId(1);
+    s.identity.name = "节点1".into();
+    s.auth = Auth::inline("testuser", AuthKind::Password);
+    let routes = addrs
+        .iter()
+        .map(|(host, port)| mullion_store::Route {
+            label: None,
+            host: host.clone(),
+            port: *port,
+            network: NetworkPrefs::default(),
+        })
+        .collect();
+    s.set_routes(routes).unwrap();
+    f.session = vec![s];
+    f.credential.clear();
+    f.project[0].nodes = vec![SessionId(1)];
+    f.project[0].preferred = None;
+    let secrets: BTreeMap<String, SecretEntry> = [(
+        "1".to_string(),
+        SecretEntry {
+            password: Some("test-password".into()),
+            ..Default::default()
+        },
+    )]
+    .into_iter()
+    .collect();
     let plain = toml::to_string_pretty(&secrets).unwrap();
     let blob = mullion_store::seal_secrets(plain.as_bytes(), DEMO_PASSWORD).unwrap();
     pack_text(

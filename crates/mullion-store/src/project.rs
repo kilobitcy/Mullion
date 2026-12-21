@@ -529,9 +529,10 @@ mod tests {
     /// `[[project]].archived_at`),又升到 13(F268,`[[tunnel]].name`):
     /// 旧客户端读到新版本会把新增键当未知字段丢掉再写回 —— **用户设的
     /// 图标 / 归档判断 / 隧道名字静默消失**。拒绝比装作能用好。
+    /// 再升到 16(F410,`[[session.routes]]`)。
     #[test]
     fn the_schema_version_is_bumped_so_old_clients_refuse_instead_of_dropping_projects() {
-        assert_eq!(crate::model::CURRENT_SCHEMA, 15);
+        assert_eq!(crate::model::CURRENT_SCHEMA, 16);
     }
 
     /// F340:备忘要能原样往返;没有备忘时不写出 `memos` 键(老文件与新文件
@@ -798,6 +799,8 @@ created_at = "2026-09-01T00:00:00Z"
                 },
                 sftp: crate::sftp::SftpPrefs::default(),
                 last_connected_at: None,
+                route_label: None,
+                routes: Vec::new(),
             }
         }
 

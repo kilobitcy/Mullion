@@ -93,6 +93,17 @@ pub struct SessionRecord {
     /// 本切片为它升了 v11→v12。)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected_at: Option<String>,
+    /// F410:第 1 条线路的标签(第 1 条线路本身就是 `connection.host/port` +
+    /// `network`)。`None` = 界面自动起名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_label: Option<String>,
+    /// F410:第 2 条起的线路,按**尝试顺序**排(设计 D5:完全按用户排的顺序)。
+    /// 单线路会话为空,不写出这个键。
+    ///
+    /// **升了 schema(v16)**:旧客户端读到会把它当未知字段丢掉再写回,
+    /// 用户配的线路静默消失,丢了不会自愈。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::route::Route>,
 }
 
 /// 一条会话的**敏感**部分,加密后存 secrets.enc。
@@ -269,6 +280,14 @@ pub struct AppearancePrefs {
 /// v15 = v14 + `TunnelKind::Adb`(F389):旧客户端读到未知的 `kind` 会整份解析失败 ——
 /// 升号让它报「版本过新」而不是「文件损坏」;同样没有迁移代码。
 ///
+/// v16 = v15 + `[[session.routes]]` 与 `session.route_label`(F410):一条会话
+/// 可含多条线路。
+///
+/// 同样**没有一行迁移转换代码**(旧文件没这两个键 → `serde(default)` 补空)。
+/// **无条件升号**,不做「单线路保持 15」:写盘恒盖 `CURRENT_SCHEMA`、加载以
+/// `< CURRENT_SCHEMA` 判迁移并覆盖 `.bak`,条件式版本与这套机制冲突(设计 D10)。
+/// 升号理由同 v12:线路是用户配的,旧客户端丢掉再写回不会自愈。
+///
 /// v14 = v13 + `[[project]].memos`:项目可挂多条备忘(F340)。
 ///
 /// 同样**没有一行迁移转换代码**(旧文件没这个键 → `serde(default)` 补空表)。
@@ -280,7 +299,7 @@ pub struct AppearancePrefs {
 /// **用户的决定**,丢了不会自愈,而是被系统悄悄推翻。判据是「丢了能不能自己长
 /// 回来」,不是「字段形状像不像」——下次再加姿态相似的字段,先问这句,别照抄
 /// `last_accessed_at` 不升号。
-pub const CURRENT_SCHEMA: u32 = 15;
+pub const CURRENT_SCHEMA: u32 = 16;
 
 fn schema_v1() -> u32 {
     1
@@ -342,6 +361,8 @@ mod tests {
             automation: crate::automation::AutomationPrefs::default(),
             sftp: crate::sftp::SftpPrefs::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 
@@ -399,6 +420,8 @@ mod tests {
             automation: crate::automation::AutomationPrefs::default(),
             sftp: crate::sftp::SftpPrefs::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         };
         let file = SessionsFile {
             schema_version: CURRENT_SCHEMA,
@@ -436,6 +459,8 @@ mod tests {
             automation: crate::automation::AutomationPrefs::default(),
             sftp: crate::sftp::SftpPrefs::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         };
         let file = SessionsFile {
             schema_version: CURRENT_SCHEMA,

@@ -101,8 +101,8 @@ impl AppearanceCache {
                 Some(g) => mullion_store::resolve(&[rec as &dyn PrefsLayer, g as &dyn PrefsLayer]),
                 None => mullion_store::resolve(&[rec as &dyn PrefsLayer]),
             };
-            let proxied = !matches!(cfg.proxy, None | Some(mullion_store::ProxyChoice::Direct));
-            if proxied || !cfg.jump.is_empty() {
+            // F411:判据与手机端同源 —— 没有任何一条直连线路才算经路由。
+            if mullion_store::route::is_routed(rec, group) {
                 self.routed.insert(rec.id);
             }
             self.map.insert(
@@ -491,6 +491,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 
@@ -545,6 +547,27 @@ mod tests {
         assert!(c.is_routed(SessionId(3)), "从分组继承了代理");
         assert!(!c.is_routed(SessionId(4)), "显式 Direct 盖掉分组代理");
         assert!(!c.is_routed(SessionId(99)), "缓存里没有的按直连");
+    }
+
+    /// F411:多线路设备只要有一条线路是直连就不算「经路由」。
+    ///
+    /// 自证会变红:`rebuild` 里换回只看第 1 条线路的 `proxied || !cfg.jump.is_empty()`。
+    #[test]
+    fn a_device_with_one_plain_route_is_not_routed_f411() {
+        use mullion_store::{JumpRef, Route};
+        let mut rec = rec(1, None, AppearancePrefs::default());
+        rec.network.jump = Some(vec![JumpRef(SessionId(2))]);
+        let mut c = AppearanceCache::default();
+        c.rebuild(&[rec.clone()], &[]);
+        assert!(c.is_routed(rec.id), "只有跳板这一条线路");
+        rec.routes.push(Route {
+            label: None,
+            host: "h2".into(),
+            port: 22,
+            network: Default::default(),
+        });
+        c.rebuild(&[rec.clone()], &[]);
+        assert!(!c.is_routed(rec.id));
     }
 
     /// 会话自己设了色就用自己的。

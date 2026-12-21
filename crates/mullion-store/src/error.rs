@@ -84,6 +84,8 @@ pub enum StoreError {
     /// v<5 的迁移会按文件里记的**本机路径**去读私钥,那些路径指向桌面文件,
     /// 在手机上既没意义又是一条任意读文件的口子,所以直接拒收,让用户重新导出。
     PackTooOld(u32),
+    /// F410:线路列表不合法(空 / 认证代理端点不止一个)。
+    Routes(crate::route::RouteIssue),
 }
 
 impl fmt::Display for StoreError {
@@ -155,6 +157,7 @@ impl fmt::Display for StoreError {
                 f,
                 "这份包的格式太旧(schema v{v}),请用新版桌面端重新导出"
             ),
+            StoreError::Routes(e) => write!(f, "线路配置不合法:{e}"),
         }
     }
 }

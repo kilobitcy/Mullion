@@ -193,7 +193,7 @@ pub struct UiState {
     // 统一施加(与既有 request_disconnect/request_quit 同构)。---
     /// 点了「删除」但还没二次确认;确认后转成 `delete_request`。
     pub pending_delete: Option<SessionId>,
-    /// 双击行 / 点「连接」→ app 事后据此 `ssh_config_for` + `spawn_connect`。
+    /// 双击行 / 点「连接」→ app 事后据此 `dial_routes_for` + `spawn_connect`。
     pub connect_request: Option<SessionId>,
     /// F44:本次连接一次性跳过自动化(右键菜单)。app.rs 消费后立即清零 ——
     /// 右键跳过一次之后,普通双击连接若还静默跳过,用户会以为自动化坏了。

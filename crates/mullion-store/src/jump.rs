@@ -43,6 +43,17 @@ pub fn expand_chain_of(
     expand_from(None, chain, sessions, groups)
 }
 
+/// F411:一条**线路**的跳板链展开。发起方是已入库的设备 `origin`,参与环检测
+/// (线路经过自己 = 环);与 [`expand_chain`] 共用 `expand_from` 内核。
+pub(crate) fn expand_for_route(
+    origin: SessionId,
+    chain: &[crate::network::JumpRef],
+    sessions: &BTreeMap<SessionId, SessionRecord>,
+    groups: &BTreeMap<crate::model::GroupId, crate::group::GroupRecord>,
+) -> Result<Vec<SessionId>, StoreError> {
+    expand_from(Some(origin), chain, sessions, groups)
+}
+
 /// 两个入口共用的内核。`origin` 只用于环检测入栈与错误定位;
 /// `None` = 发起方尚未入库。
 fn expand_from(
@@ -152,6 +163,8 @@ mod tests {
             automation: crate::automation::AutomationPrefs::default(),
             sftp: crate::sftp::SftpPrefs::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 
@@ -377,6 +390,32 @@ mod tests {
         assert!(
             matches!(err, StoreError::JumpCycle(_)),
             "环必须报错,实际: {err:?}"
+        );
+    }
+
+    /// F410 / 设计 D8:一台设备被别人当跳板时,**只认它的第 1 条线路**。
+    /// 第 2 条线路自己挂的跳板不参与链展开,也不参与环检测。
+    ///
+    /// 自证会变红:把 `visit` 里 `resolve(&layers).jump` 换成读 `rec.routes[0].network.jump`
+    /// (改 `expand_chain` 入口无效 —— 目标本身没有第 2 条线路)。
+    #[test]
+    fn a_jump_host_is_expanded_through_its_first_route_only() {
+        // 2 是跳板:第 1 条线路直连;第 2 条线路经 3。
+        let mut jump_host = rec(2, vec![]);
+        jump_host.routes.push(crate::route::Route {
+            label: None,
+            host: "alt".into(),
+            port: 22,
+            network: crate::network::NetworkPrefs {
+                proxy: None,
+                jump: Some(vec![JumpRef(SessionId(3))]),
+            },
+        });
+        let idx = index(vec![rec(1, vec![2]), jump_host, rec(3, vec![])]);
+        assert_eq!(
+            expand_chain(SessionId(1), &idx, &no_groups()).unwrap(),
+            vec![SessionId(2)],
+            "第 2 条线路的跳板(3)不该出现在链里"
         );
     }
 }

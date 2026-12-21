@@ -116,6 +116,7 @@ impl From<StoreError> for FfiError {
             | S::TunnelNotFound(_)
             | S::CredentialNotFound(_)
             | S::CredentialInUse(_)
+            | S::Routes(_)
             | S::NoMasterPassword => Self::Internal(e.to_string()),
         }
     }

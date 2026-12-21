@@ -12,6 +12,7 @@ pub mod known_hosts;
 pub mod ledger;
 pub mod proxy;
 pub mod remove_tree;
+pub mod route_pick;
 pub mod schedule;
 pub mod session;
 pub mod sftp;

@@ -1056,6 +1056,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 

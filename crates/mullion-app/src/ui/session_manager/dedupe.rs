@@ -18,6 +18,9 @@ use mullion_store::{display_user, CredentialRecord, GroupRecord, SessionId, Sess
 /// ——**外加协议**:列表按协议分页(F118)之后,两个协议的记录永远不会同框
 /// 出现,把它们判成同形等于给一个不存在的视觉冲突加噪音。而「同一台机器
 /// 建一条 SSH + 一条 SFTP」是 D1 明确接受的正常用法。
+///
+/// F411:多线路设备只比第 1 条线路(`connection`)—— 列表与表单目前只展示、
+/// 只编辑这一条,用户看到的「同形」就是这一条。
 fn looks_same(a: &SessionRecord, b: &SessionRecord, credentials: &[CredentialRecord]) -> bool {
     a.identity.name == b.identity.name
         // 比的是**列表上写出来的那个用户名**(F74):引用共享凭据的会话,
@@ -158,6 +161,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 

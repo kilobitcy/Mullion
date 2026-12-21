@@ -636,6 +636,8 @@ impl Vault {
             automation: draft.automation,
             sftp: draft.sftp,
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         });
         id
     }
@@ -873,6 +875,99 @@ impl Vault {
             .ok_or(StoreError::NotFound(id))?;
         rec.sftp.bookmarks = marks;
         Ok(())
+    }
+
+    /// F410:整份替换一条会话的线路列表(第 1 条写回 `connection`/`network`)。
+    ///
+    /// **校验先跑、通过了才写**。认证代理的约束按该会话所在分组的继承结果判。
+    pub fn set_routes(
+        &mut self,
+        id: SessionId,
+        routes: Vec<crate::route::Route>,
+        now_rfc3339: &str,
+    ) -> Result<(), StoreError> {
+        self.sync_from_disk_if_untouched();
+        let rec = self.get(id).ok_or(StoreError::NotFound(id))?;
+        let group = rec
+            .identity
+            .group_id
+            .and_then(|gid| self.groups.iter().find(|g| g.id == gid));
+        crate::route::validate_routes(&routes, group).map_err(StoreError::Routes)?;
+        let rec = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(StoreError::NotFound(id))?;
+        rec.set_routes(routes).map_err(StoreError::Routes)?;
+        rec.modified_at = now_rfc3339.to_string();
+        Ok(())
+    }
+
+    fn merge_tables(&self) -> crate::merge::Tables<'_> {
+        crate::merge::Tables {
+            sessions: &self.sessions,
+            groups: &self.groups,
+            tunnels: &self.tunnels,
+            projects: &self.projects,
+        }
+    }
+
+    /// F410:算出把 `absorb` 并进 `keep` 的结果,**不改库**。确认页用它。
+    ///
+    /// `fingerprint_of` 按 `(host, port)` 查主机指纹(调用方用
+    /// `mullion_ssh::known_hosts::host_key_id` 拼键去查 `KnownHostsFile`)。
+    pub fn preview_merge(
+        &self,
+        keep: SessionId,
+        absorb: SessionId,
+        fingerprint_of: &dyn Fn(&str, u16) -> Option<String>,
+        now_rfc3339: &str,
+    ) -> Result<crate::merge::MergePlan, crate::merge::MergeRefusal> {
+        let secret_of = |id: SessionId| self.secret(id).cloned();
+        crate::merge::plan(
+            keep,
+            absorb,
+            &self.merge_tables(),
+            &secret_of,
+            fingerprint_of,
+            now_rfc3339,
+        )
+    }
+
+    /// F410:把 `absorb` 并进 `keep`。**不可逆**;只改内存,落盘仍由调用方 `save()`。
+    ///
+    /// 先重读盘上那份(F247)再**重新算一遍**,不复用预览时的结果 —— 预览到
+    /// 确认之间别的实例可能改过库。返回实际执行的那份计划。
+    ///
+    /// 备份、「有连接在用」的判断、布局/历史文件里的引用,都是调用方(app,F414)
+    /// 的事;这里只管 `sessions.toml` 与 `secrets.enc` 里的东西。
+    pub fn merge_sessions(
+        &mut self,
+        keep: SessionId,
+        absorb: SessionId,
+        fingerprint_of: &dyn Fn(&str, u16) -> Option<String>,
+        now_rfc3339: &str,
+    ) -> Result<crate::merge::MergePlan, crate::merge::MergeRefusal> {
+        self.sync_from_disk_if_untouched();
+        let plan = self.preview_merge(keep, absorb, fingerprint_of, now_rfc3339)?;
+        crate::merge::apply(
+            &plan,
+            &mut self.sessions,
+            &mut self.groups,
+            &mut self.tunnels,
+            &mut self.projects,
+        );
+        // 密文:先删被并入方的键,再按合并结果覆盖保留方的键。
+        self.secrets.remove(&absorb.0.to_string());
+        match plan.merged_secret.clone() {
+            Some(sec) => {
+                self.secrets.insert(keep.0.to_string(), sec);
+            }
+            None => {
+                self.secrets.remove(&keep.0.to_string());
+            }
+        }
+        Ok(plan)
     }
 
     pub fn groups(&self) -> &[GroupRecord] {
@@ -1459,6 +1554,39 @@ impl Vault {
         Ok(ids.into_iter().map(|i| sessions[&i].clone()).collect())
     }
 
+    /// F411:设备每条线路生效的代理与跳板链,按用户顺序。**跳板链逐条线路解析**:
+    /// 一条线路的跳板悬空/成环只让那一条 `Err`,其余照常可拨。
+    ///
+    /// 第 1 条与 [`Self::resolve_for`] + [`Self::expand_jump_chain`] 的结果相同
+    /// (守护 `the_first_route_path_matches_the_legacy_resolution`)。
+    pub fn route_paths(&self, id: SessionId) -> Result<Vec<RoutePath>, StoreError> {
+        let rec = self.get(id).ok_or(StoreError::NotFound(id))?;
+        let group = rec
+            .identity
+            .group_id
+            .and_then(|gid| self.groups.iter().find(|g| g.id == gid));
+        let (sessions, groups) = self.jump_index();
+        Ok(rec
+            .all_routes()
+            .into_iter()
+            .map(|r| {
+                let (proxy, chain) = crate::route::effective_network(&r, group);
+                let jumps = crate::jump::expand_for_route(id, &chain, &sessions, &groups)
+                    .map(|ids| ids.into_iter().map(|i| sessions[&i].clone()).collect());
+                let label = crate::route::display_label(&r, &chain, proxy.as_ref(), |s| {
+                    sessions.get(&s).map(|x| x.identity.name.clone())
+                });
+                RoutePath {
+                    label,
+                    host: r.host,
+                    port: r.port,
+                    proxy,
+                    jumps,
+                }
+            })
+            .collect())
+    }
+
     /// 建两张全量索引。展开跳板要读每个跳板会话自身(含继承)的链,
     /// 只传目标那一条不够。
     fn jump_index(
@@ -1477,6 +1605,19 @@ impl Vault {
     pub(crate) fn secrets_keys_for_test(&self) -> Vec<String> {
         self.secrets.keys().cloned().collect()
     }
+}
+
+/// F411:一条线路解析后的样子。app/ffi 拿它物化 `SshConfig`。
+/// 不 derive `Clone`:`StoreError` 不是 `Clone`。
+#[derive(Debug)]
+pub struct RoutePath {
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    /// 生效的代理(线路自己的,否则分组的)。
+    pub proxy: Option<crate::network::ProxyChoice>,
+    /// 按拨号顺序的跳板记录。跳板用**它自己的第 1 条线路**(D8)。
+    pub jumps: Result<Vec<SessionRecord>, StoreError>,
 }
 
 /// `load_sessions` 的产物。
@@ -1842,6 +1983,8 @@ mod tests {
             identity: after.identity.clone(),
             modified_at: after.modified_at.clone(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
             ..before.clone()
         };
         assert_eq!(
@@ -3983,6 +4126,8 @@ path = "/var/log"
         assert_eq!(
             SessionRecord {
                 last_connected_at: None,
+                route_label: None,
+                routes: Vec::new(),
                 ..after
             },
             before,
@@ -4488,5 +4633,263 @@ has_passphrase = false
         assert_eq!(ok.tunnel.len(), 1);
         // 2^63:i64 装不下的最小值
         assert!(toml::from_str::<SessionsFile>(&doc("9223372036854775808")).is_err());
+    }
+
+    /// F410:v15 的库打开即升到 16 —— 留 `.bak`、内容不变、单线路。
+    ///
+    /// 自证会变红:把 `CURRENT_SCHEMA` 改回 15(`.bak` 不再产生)。
+    #[test]
+    fn a_v15_library_is_backed_up_and_reads_as_single_route_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+            v.add(draft_pw("A", "pw"), "2026-12-17T00:00:00Z");
+            v.save().unwrap();
+        }
+        let path = dir.path().join("sessions.toml");
+        let now = fs::read_to_string(&path).unwrap();
+        let old = now.replace(
+            &format!("schema_version = {CURRENT_SCHEMA}"),
+            "schema_version = 15",
+        );
+        assert_ne!(old, now, "夹具没改到版本号");
+        fs::write(&path, &old).unwrap();
+
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("sessions.toml.bak")).unwrap(),
+            old,
+            "升级前必须留下原文件"
+        );
+        assert!(v.list()[0].routes.is_empty());
+        assert_eq!(
+            v.secret(v.list()[0].id).unwrap().password.as_deref(),
+            Some("pw")
+        );
+        v.save().unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("schema_version = 16"));
+    }
+
+    fn extra_route(host: &str, port: u16) -> crate::route::Route {
+        crate::route::Route {
+            label: None,
+            host: host.into(),
+            port,
+            network: crate::network::NetworkPrefs::default(),
+        }
+    }
+
+    /// F410:编辑器保存(`update`)拿的是不含线路的 `SessionDraft` —— 第 2 条起的
+    /// 线路与第 1 条的标签**必须留着**。R4 之前没有任何界面能把它们配回来。
+    ///
+    /// 自证会变红:在 `update` 里加一句 `rec.routes.clear();`。
+    #[test]
+    fn saving_from_the_editor_does_not_wipe_extra_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let id = v.add(draft_pw("A", "pw"), "t0");
+        let mut all = v.get(id).unwrap().all_routes();
+        all[0].label = Some("公司".into());
+        all.push(extra_route("127.0.0.1", 47317));
+        v.set_routes(id, all, "t1").unwrap();
+
+        v.update(id, draft_pw("A 改名", "pw"), "t2").unwrap();
+        let rec = v.get(id).unwrap();
+        assert_eq!(rec.routes, vec![extra_route("127.0.0.1", 47317)]);
+        assert_eq!(rec.route_label.as_deref(), Some("公司"));
+    }
+
+    /// 克隆把线路一起带走(线路是配置,不是用量)。
+    #[test]
+    fn cloning_a_session_carries_its_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let id = v.add(draft_pw("A", "pw"), "t0");
+        let mut all = v.get(id).unwrap().all_routes();
+        all.push(extra_route("127.0.0.1", 47317));
+        v.set_routes(id, all, "t1").unwrap();
+        let copy = v.clone_session(id, "t2").unwrap();
+        assert_eq!(v.get(copy).unwrap().routes.len(), 1);
+    }
+
+    /// `set_routes` 先校验、通过了才写;不存在的会话报 `NotFound`。
+    #[test]
+    fn set_routes_validates_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let id = v.add(draft_pw("A", "pw"), "t0");
+        let proxied = |p: &str| {
+            let mut r = extra_route("h", 22);
+            r.network.proxy = Some(crate::network::ProxyChoice::Socks5(
+                crate::network::ProxyEndpoint {
+                    host: p.into(),
+                    port: 1080,
+                    user: Some("u".into()),
+                },
+            ));
+            r
+        };
+        let err = v
+            .set_routes(id, vec![proxied("p1"), proxied("p2")], "t1")
+            .unwrap_err();
+        assert!(err.to_string().contains("代理"), "{err}");
+        assert!(v.get(id).unwrap().routes.is_empty(), "拒绝时不许改动");
+        assert_eq!(v.get(id).unwrap().modified_at, "t0");
+        assert!(v
+            .set_routes(SessionId(999), vec![extra_route("h", 22)], "t1")
+            .is_err());
+    }
+
+    /// F410:合并后被并入方的密文条目必须消失,保留方的内联密码还在。
+    ///
+    /// 自证会变红:删掉 `merge_sessions` 里 `self.secrets.remove(&absorb...)`。
+    #[test]
+    fn merging_moves_secrets_and_leaves_no_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let a = v.add(draft_pw("A", "pw"), "t");
+        let b = v.add(draft_pw("B", "pw"), "t");
+        let mut all = v.get(b).unwrap().all_routes();
+        all[0].host = "other".into();
+        v.set_routes(b, all, "t").unwrap();
+        // 准入要求两边都主动连上过(D7)。
+        v.touch_session_connected(a, "2026-12-01T00:00:00Z");
+        v.touch_session_connected(b, "2026-12-01T00:00:00Z");
+        let fp = |_: &str, _: u16| Some("SHA256:X".to_string());
+        v.merge_sessions(a, b, &fp, "now").unwrap();
+        assert!(v.secret(b).is_none());
+        assert_eq!(v.secret(a).unwrap().password.as_deref(), Some("pw"));
+        assert_eq!(v.get(a).unwrap().all_routes().len(), 2);
+        // 明文不落盘的既有守护(f70)靠 save 路径保证,这里只确认能存能开。
+        v.save().unwrap();
+        let v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        assert!(v.get(b).is_none());
+    }
+
+    /// F411:第 1 条线路的解析结果必须与 F411 之前的 `resolve_for` + `expand_jump_chain`
+    /// 逐字段相同 —— 单线路设备的拨号不许因本片改变。
+    #[test]
+    fn the_first_route_path_matches_the_legacy_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let gid = v.add_group("生产".into());
+        v.group_mut(gid).unwrap().network = crate::network::NetworkPrefs {
+            proxy: Some(crate::network::ProxyChoice::Socks5(
+                crate::network::ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 7891,
+                    user: None,
+                },
+            )),
+            jump: None,
+        };
+        let jump_id = v.add(draft(), "2026-07-31T00:00:00Z");
+        let mut d = draft();
+        d.identity.group_id = Some(gid);
+        d.connection.host = "target".into();
+        d.network.jump = Some(vec![crate::network::JumpRef(jump_id)]);
+        let id = v.add(d, "2026-07-31T00:00:00Z");
+
+        let paths = v.route_paths(id).unwrap();
+        assert_eq!(paths.len(), 1);
+        let legacy = v.resolve_for(id).unwrap();
+        assert!(legacy.proxy.is_some(), "夹具须真带分组代理");
+        assert_eq!(paths[0].proxy, legacy.proxy);
+        let jumps: Vec<_> = paths[0]
+            .jumps
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        let legacy_jumps: Vec<_> = v
+            .expand_jump_chain(id)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(jumps, vec![jump_id]);
+        assert_eq!(jumps, legacy_jumps);
+        let rec = v.get(id).unwrap();
+        assert_eq!(
+            (paths[0].host.as_str(), paths[0].port),
+            (rec.connection.host.as_str(), rec.connection.port)
+        );
+    }
+
+    #[test]
+    fn each_route_resolves_its_own_network_and_a_dangling_jump_fails_only_that_route() {
+        use crate::network::{JumpRef, NetworkPrefs};
+        use crate::route::Route;
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let a = v.add(draft(), "2026-07-31T00:00:00Z");
+        let mut dj = draft();
+        dj.identity.name = "跳板甲".into();
+        let j = v.add(dj, "2026-07-31T00:00:00Z");
+        let mut routes = v.get(a).unwrap().all_routes();
+        routes.push(Route {
+            label: None,
+            host: "10.0.0.9".into(),
+            port: 22,
+            network: NetworkPrefs {
+                jump: Some(vec![JumpRef(j)]),
+                ..Default::default()
+            },
+        });
+        routes.push(Route {
+            label: Some("备用".into()),
+            host: "10.0.0.10".into(),
+            port: 2222,
+            network: NetworkPrefs {
+                jump: Some(vec![JumpRef(SessionId(99))]),
+                ..Default::default()
+            },
+        });
+        v.set_routes(a, routes, "2026-07-31T00:00:01Z").unwrap();
+        let p = v.route_paths(a).unwrap();
+        assert_eq!(p.len(), 3);
+        assert!(p[0].jumps.as_ref().unwrap().is_empty());
+        assert_eq!(p[0].label, "直连");
+        assert_eq!(
+            p[1].jumps
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![j]
+        );
+        assert_eq!(p[1].label, "经「跳板甲」");
+        assert!(p[2].jumps.is_err(), "悬空跳板只坏这一条线路");
+        assert_eq!(p[2].label, "备用", "用户起的名字优先");
+    }
+
+    #[test]
+    fn a_route_that_jumps_through_its_own_device_is_a_cycle() {
+        use crate::network::{JumpRef, NetworkPrefs};
+        use crate::route::Route;
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(dir.path().to_path_buf(), &key()).unwrap();
+        let a = v.add(draft(), "2026-07-31T00:00:00Z");
+        let mut routes = v.get(a).unwrap().all_routes();
+        routes.push(Route {
+            label: None,
+            host: "x".into(),
+            port: 22,
+            network: NetworkPrefs {
+                jump: Some(vec![JumpRef(a)]),
+                ..Default::default()
+            },
+        });
+        v.set_routes(a, routes, "2026-07-31T00:00:01Z").unwrap();
+        let p = v.route_paths(a).unwrap();
+        assert!(
+            matches!(p[1].jumps, Err(StoreError::JumpCycle(..))),
+            "{:?}",
+            p[1].jumps
+        );
     }
 }

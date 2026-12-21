@@ -57,7 +57,7 @@ impl From<MapError> for StoreOpenError {
     }
 }
 
-/// app 侧会话存储:薄封装 Vault,增加 `ssh_config_for`。
+/// app 侧会话存储:薄封装 Vault,增加 `dial_routes_for`。
 pub struct SessionStore {
     vault: Vault,
 }
@@ -433,41 +433,58 @@ impl SessionStore {
         }
     }
 
-    /// 取会话 → 用其(已解密的)secret 组 SshConfig(双击连接用)。
+    /// F411:设备每条线路的拨号候选,按用户顺序(选路在拨号任务里做,见
+    /// `mullion_ssh::route_pick`)。身份/认证在设备级解析一次(D2),任何一条线路的
+    /// 跳板解析失败只坏那一条(跳板悬空/成环硬失败,绝不静默直连,设计 §6)。
+    /// 同时带回 `wants_sftp`(D24/F50:SFTP 节点连上后开 sftp subsystem 而不是 PTY)。
     ///
-    /// 拨号链在这里物化:代理来自继承解析,跳板来自引用图展开。
-    /// 跳板悬空/成环会在此**硬失败**——静默直连会让用户以为流量过了堡垒机(设计 §6)。
-    ///
-    /// 丢弃 `wants_sftp`——隧道那条调用(`start_tunnel`)永远只连 SSH 会话
-    /// (D7:SFTP 不参与隧道),这一位对它没有意义。点「连接」需要这一位来
-    /// 决定开终端标签还是文件标签,走 `dial_plan_for`(Task 10)。
-    pub fn ssh_config_for(&self, id: SessionId) -> Result<SshConfig, StoreOpenError> {
-        self.dial_plan_for(id).map(|(cfg, _)| cfg)
-    }
-
-    /// 同 `ssh_config_for`,多带回 `wants_sftp`(D24/F50:SFTP 节点连上后开
-    /// sftp subsystem 而不是 PTY)。两者共用同一套解析内核,不是分叉的第二条
-    /// 拨号逻辑——否则「哪条会正确映射」这类偏差迟早出现。
-    pub fn dial_plan_for(&self, id: SessionId) -> Result<(SshConfig, bool), StoreOpenError> {
+    /// 整台设备不可拨(会话不在、凭据悬空、缺密文)才整体 `Err`。
+    pub fn dial_routes_for(
+        &self,
+        id: SessionId,
+    ) -> Result<(Vec<mullion_ssh::route_pick::RouteCand<SshConfig>>, bool), StoreOpenError> {
         let rec = self.vault.get(id).ok_or(StoreOpenError::NotFound(id))?;
         let secret = self.vault.secret(id);
         // F74:先解析身份(引用的凭据可能悬空 → 在这里 `?` 出去),再物化。
         let auth = self.vault.resolve_auth(rec)?;
         let DialPlan {
-            mut cfg,
+            cfg: base,
             wants_sftp,
         } = to_dial_plan(rec, &auth)?;
-
-        let resolved = self.vault.resolve_for(id)?;
-        let jumps = self.vault.expand_jump_chain(id)?;
-        let hops = self.resolve_jumps(&jumps)?;
-        cfg.hops = super::dial_plan::build_hops_with_proxy_secret(
-            resolved.proxy.as_ref(),
-            &hops,
-            // 代理口令始终取**目标会话**的侧车,不跟着凭据走(设计 D4)。
-            secret,
-        );
-        Ok((cfg, wants_sftp))
+        let routes = self
+            .vault
+            .route_paths(id)?
+            .into_iter()
+            .map(|p| {
+                let plan = p
+                    .jumps
+                    .map_err(StoreOpenError::from)
+                    .and_then(|jumps| {
+                        let hops = self.resolve_jumps(&jumps)?;
+                        let mut cfg = base.clone();
+                        cfg.host = p.host.clone();
+                        cfg.port = p.port;
+                        cfg.hops = super::dial_plan::build_hops_with_proxy_secret(
+                            p.proxy.as_ref(),
+                            &hops,
+                            // 代理口令始终取**目标会话**的侧车,不跟着凭据走(设计 D4/D9)。
+                            secret,
+                        );
+                        Ok(cfg)
+                    })
+                    .map_err(|e| e.to_string());
+                let key = plan.as_ref().map_or_else(
+                    |_| String::new(),
+                    |c| mullion_ssh::route_pick::first_hop_key(&c.hops, &c.host, c.port),
+                );
+                mullion_ssh::route_pick::RouteCand {
+                    label: p.label,
+                    key,
+                    plan,
+                }
+            })
+            .collect();
+        Ok((routes, wants_sftp))
     }
 
     /// 每一跳都解析成「跳板记录 + 它自己的身份」。任何一跳引用的凭据悬空,
@@ -489,7 +506,7 @@ impl SessionStore {
 
     /// 按**草稿**(含未保存改动)组 SshConfig。「测试连接」(F92)用。
     ///
-    /// 与 `ssh_config_for` 走同一套解析内核(`resolve_layer` /
+    /// 与 `dial_routes_for` 走同一套解析内核(`resolve_layer` /
     /// `expand_jump_chain_of`),只是入口从「库里的 id」换成「手上的草稿」。
     /// 不是第二条解析路径 —— 否则「测试通过、保存后连不上」这种最伤
     /// 信任的 bug 迟早出现。
@@ -529,6 +546,8 @@ fn draft_to_record(d: &SessionDraft) -> SessionRecord {
         automation: d.automation.clone(),
         sftp: Default::default(),
         last_connected_at: None,
+        route_label: None,
+        routes: Vec::new(),
     }
 }
 
@@ -539,6 +558,16 @@ mod tests {
     use mullion_store::{
         Auth, AuthKind, Connection, Identity, InMemoryKey, Protocol, SecretEntry, SessionDraft,
     };
+
+    /// 第 1 条线路的 cfg —— F411 之前 `ssh_config_for` 的语义。
+    fn first_route_cfg(store: &SessionStore, id: SessionId) -> Result<SshConfig, String> {
+        let (routes, _) = store.dial_routes_for(id).map_err(|e| e.to_string())?;
+        routes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "无线路".to_string())?
+            .plan
+    }
 
     fn draft() -> SessionDraft {
         SessionDraft {
@@ -569,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn open_add_then_ssh_config_for() {
+    fn open_add_then_first_route_cfg() {
         let dir = tempfile::tempdir().unwrap();
         let mut store =
             SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
@@ -577,16 +606,16 @@ mod tests {
         store.save().unwrap();
         assert_eq!(store.list().len(), 1);
         // 组连接参数:解密 secret + 映射
-        let cfg = store.ssh_config_for(id).unwrap();
+        let cfg = first_route_cfg(&store, id).unwrap();
         assert_eq!(cfg.host, "192.0.2.10");
         assert!(matches!(cfg.auth, AuthMethod::Password(p) if p == "pw"));
     }
 
     #[test]
-    fn ssh_config_for_missing_id_errors() {
+    fn first_route_cfg_missing_id_errors() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
-        assert!(store.ssh_config_for(mullion_store::SessionId(999)).is_err());
+        assert!(first_route_cfg(&store, mullion_store::SessionId(999)).is_err());
     }
 
     #[test]
@@ -622,16 +651,16 @@ mod tests {
         d.identity.group_id = Some(gid);
         let id = store.add(d, "2026-07-31T00:00:00Z");
 
-        let cfg = store.ssh_config_for(id).unwrap();
+        let cfg = first_route_cfg(&store, id).unwrap();
         assert_eq!(cfg.hops.len(), 1, "继承来的代理应成为一跳");
         assert!(matches!(cfg.hops[0], mullion_ssh::hop::Hop::Socks5 { .. }));
     }
 
-    /// 配了跳板的会话,`ssh_config_for` 产出的拨号链必须真的带上跳板——这是本切片
+    /// 配了跳板的会话,`dial_routes_for` 产出的拨号链必须真的带上跳板——这是本切片
     /// 最严重的事故模型(用户以为流量过了堡垒机,实际直连目标)的兜底。
     /// `ssh_config_carries_hops_from_inherited_proxy` 只覆盖了「代理继承」这条路径,
     /// 跳板走的是另一条(`expand_jump_chain` + `jump_auth`),两条路径都要被
-    /// `ssh_config_for` 这个唯一生产入口正确覆盖,缺一不可。
+    /// `dial_routes_for` 这个唯一生产入口正确覆盖,缺一不可。
     #[test]
     fn ssh_config_carries_hops_from_configured_jump_chain() {
         let dir = tempfile::tempdir().unwrap();
@@ -650,7 +679,7 @@ mod tests {
         };
         let id = store.add(d, "2026-07-31T00:00:00Z");
 
-        let cfg = store.ssh_config_for(id).unwrap();
+        let cfg = first_route_cfg(&store, id).unwrap();
         assert_eq!(
             cfg.hops.len(),
             1,
@@ -660,6 +689,78 @@ mod tests {
             mullion_ssh::hop::Hop::SshJump { host, .. } => assert_eq!(host, "203.0.113.1"),
             other => panic!("跳板应物化成 SshJump,实际: {other:?}"),
         }
+    }
+
+    /// F411:多线路设备 → 每条线路一份完整 `SshConfig`(同一身份,各自的 host/port/hops)。
+    #[test]
+    fn every_route_becomes_its_own_dial_candidate_with_the_same_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
+        let mut bastion = draft();
+        bastion.identity.name = "bastion".into();
+        bastion.connection.host = "203.0.113.1".into();
+        let bastion_id = store.add(bastion, "2026-07-31T00:00:00Z");
+        let id = store.add(draft(), "2026-07-31T00:00:00Z");
+        let mut routes = store.vault.get(id).unwrap().all_routes();
+        routes.push(mullion_store::Route {
+            label: None,
+            host: "198.51.100.20".into(),
+            port: 2222,
+            network: mullion_store::NetworkPrefs {
+                jump: Some(vec![mullion_store::JumpRef(bastion_id)]),
+                ..Default::default()
+            },
+        });
+        store
+            .vault
+            .set_routes(id, routes, "2026-07-31T00:00:00Z")
+            .unwrap();
+        let (cands, wants_sftp) = store.dial_routes_for(id).unwrap();
+        assert!(!wants_sftp);
+        assert_eq!(cands.len(), 2);
+        let a = cands[0].plan.as_ref().unwrap();
+        let b = cands[1].plan.as_ref().unwrap();
+        assert!(a.hops.is_empty());
+        assert_eq!((b.host.as_str(), b.port), ("198.51.100.20", 2222));
+        assert_eq!(b.hops.len(), 1, "第 2 条经跳板");
+        assert_eq!(a.user, b.user, "D2:凭据是设备级的");
+        assert_eq!(
+            cands[0].key,
+            format!("{}:{}", a.host.to_ascii_lowercase(), a.port)
+        );
+        assert_eq!(
+            cands[1].key,
+            mullion_ssh::route_pick::first_hop_key(&b.hops, &b.host, b.port),
+            "键与拨号器首跳同源"
+        );
+        assert_eq!(cands[0].label, "直连");
+    }
+
+    #[test]
+    fn a_broken_route_does_not_take_the_device_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
+        let id = store.add(draft(), "2026-07-31T00:00:00Z");
+        let mut routes = store.vault.get(id).unwrap().all_routes();
+        routes.push(mullion_store::Route {
+            label: None,
+            host: "h".into(),
+            port: 22,
+            network: mullion_store::NetworkPrefs {
+                jump: Some(vec![mullion_store::JumpRef(mullion_store::SessionId(999))]),
+                ..Default::default()
+            },
+        });
+        store
+            .vault
+            .set_routes(id, routes, "2026-07-31T00:00:00Z")
+            .unwrap();
+        let (cands, _) = store.dial_routes_for(id).unwrap();
+        assert!(cands[0].plan.is_ok());
+        assert!(cands[1].plan.is_err());
+        assert!(cands[1].key.is_empty());
     }
 
     /// 跳板悬空必须硬失败,不许静默直连(安全属性,设计 §6)。
@@ -675,7 +776,7 @@ mod tests {
         };
         let id = store.add(d, "2026-07-31T00:00:00Z");
         assert!(
-            store.ssh_config_for(id).is_err(),
+            first_route_cfg(&store, id).is_err(),
             "悬空跳板必须报错,绝不能悄悄直连"
         );
     }
@@ -683,11 +784,11 @@ mod tests {
     /// F92:拨测组的是**手上这份草稿**,不是库里存着的旧值。
     ///
     /// 场景:用户打开已存会话、把 host 改成新地址、还没点保存就点「测试连接」。
-    /// 若实现退化成按 id 去库里查(`ssh_config_for`),测的就是老机器 ——
+    /// 若实现退化成按 id 去库里查(`dial_routes_for`),测的就是老机器 ——
     /// 用户会得到一个与他眼前表单无关的结论。
     ///
     /// 自证变红的方式:把 `ssh_config_for_draft` 的函数体改成
-    /// `self.ssh_config_for(SessionId(1))`(即按库里的记录组),
+    /// `self.dial_routes_for(SessionId(1))`(即按库里的记录组),
     /// 而不是改测试里传的 host。
     #[test]
     fn draft_config_uses_unsaved_edits_not_the_stored_record() {
@@ -709,7 +810,7 @@ mod tests {
     /// F74:引用共享凭据的会话,拨号时用的是**凭据里的**用户名与密码,
     /// 不是会话自己身上那份(它压根没有)。
     ///
-    /// 自证变红的方式:把 `dial_plan_for` 里的 `resolve_auth(rec)?` 换回
+    /// 自证变红的方式:把 `dial_routes_for` 里的 `resolve_auth(rec)?` 换回
     /// 直接读会话记录 —— 引用型会话根本给不出 user/kind,那条路走不通,
     /// 而这正是本测试要钉住的事实。
     #[test]
@@ -740,7 +841,7 @@ mod tests {
         });
         let id = store.add(d, "2026-08-13T00:00:00Z");
 
-        let cfg = store.ssh_config_for(id).unwrap();
+        let cfg = first_route_cfg(&store, id).unwrap();
         assert_eq!(cfg.user, "ops", "用户名必须来自凭据");
         assert!(
             matches!(cfg.auth, AuthMethod::Password(p) if p == "shared-pw"),
@@ -783,7 +884,7 @@ mod tests {
         };
         let id = store.add(d, "2026-08-13T00:00:00Z");
 
-        let cfg = store.ssh_config_for(id).unwrap();
+        let cfg = first_route_cfg(&store, id).unwrap();
         match &cfg.hops[0] {
             mullion_ssh::hop::Hop::SshJump {
                 user,
@@ -797,7 +898,7 @@ mod tests {
         }
     }
 
-    /// 悬空的凭据引用必须让整条 `ssh_config_for` 报错,**绝不降级**。
+    /// 悬空的凭据引用必须让整条 `dial_routes_for` 报错,**绝不降级**。
     ///
     /// 与跳板悬空同样的道理:静默退回 agent / 空口令,用户看到的是一条
     /// 指不到原因的 AuthFailed,甚至可能以另一个身份连上去。
@@ -817,7 +918,7 @@ mod tests {
         // (第一次写成 `is_err()` 时正是这样漏过去的)。
         assert!(
             matches!(
-                store.ssh_config_for(id),
+                store.dial_routes_for(id),
                 Err(StoreOpenError::Store(StoreError::DanglingCredential(c)))
                     if c == mullion_store::CredentialId(999)
             ),

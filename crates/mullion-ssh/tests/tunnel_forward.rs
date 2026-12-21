@@ -292,7 +292,7 @@ impl HostKeyPolicy for AcceptAll {
 
 fn dial_to(sshd: std::net::SocketAddr) -> TunnelDial {
     TunnelDial {
-        cfg: SshConfig {
+        routes: mullion_ssh::route_pick::single(SshConfig {
             host: sshd.ip().to_string(),
             port: sshd.port(),
             user: USER.into(),
@@ -301,7 +301,8 @@ fn dial_to(sshd: std::net::SocketAddr) -> TunnelDial {
             rows: 24,
             term: "xterm-256color".into(),
             hops: Vec::new(),
-        },
+        }),
+        ledger: Default::default(),
         first_policy: Arc::new(AcceptAll),
         retry_policy: Arc::new(AcceptAll),
     }
@@ -867,4 +868,46 @@ async fn end_on_disconnect_reports_stopped_not_failed_when_stop_wins() {
             "第 {round} 轮:末状态应为 Stopped,实际轨迹 {st:?}"
         );
     }
+}
+
+/// F411:隧道每次尝试都经选路器 —— 第 1 条线路首跳拒绝连接时,落到第 2 条上线。
+#[tokio::test]
+async fn a_tunnel_falls_over_to_the_next_route_when_the_first_hop_is_dead() {
+    use mullion_ssh::route_pick::{first_hop_key, RouteCand};
+    // 先 bind 再 drop:端口确定没人听,连过去是拒绝连接。
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let echoed: Echoed = Arc::new(Mutex::new(Vec::new()));
+    let sshd = spawn_fwd_server(true, echoed).await;
+    let mut live = dial_to(sshd).routes.remove(0);
+    live.label = "备用".into();
+    let mut a = live.plan.clone().unwrap();
+    a.host = dead_addr.ip().to_string();
+    a.port = dead_addr.port();
+    let dead_cand = RouteCand {
+        label: "直连".into(),
+        key: first_hop_key(&a.hops, &a.host, a.port),
+        plan: Ok(a),
+    };
+    let dial = TunnelDial {
+        routes: vec![dead_cand, live],
+        ..dial_to(sshd)
+    };
+    let (seen, on_state) = sink();
+    let listener = mullion_ssh::tunnel::bind_listener(mullion_ssh::tunnel::bind_addr(false, 0))
+        .await
+        .unwrap();
+    let _handle = spawn_tunnel(Forward::Dynamic { listener }, dial, on_state);
+    let running = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, TunnelState::Running))
+    };
+    assert!(
+        wait_for(running).await,
+        "第 1 条线路首跳已死,应落到第 2 条上线,轨迹: {:?}",
+        seen.lock().unwrap()
+    );
 }

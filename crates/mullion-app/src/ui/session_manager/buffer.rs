@@ -917,6 +917,8 @@ mod tests {
             automation: AutomationPrefs::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 
@@ -1057,6 +1059,8 @@ mod tests {
             },
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         };
 
         let editor_buf = EditorBuffer::from_record(&rec);
@@ -1119,6 +1123,8 @@ mod tests {
             automation: AutomationPrefs::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         };
         let buf = EditorBuffer::from_record(&rec);
         let draft = build_draft(&buf).unwrap();

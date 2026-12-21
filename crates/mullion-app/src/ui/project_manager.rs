@@ -38,6 +38,9 @@ pub fn selectable_nodes(sessions: &[SessionRecord]) -> Vec<&SessionRecord> {
 
 /// 一条会话在 `known_hosts` 里的键。与 SSH 侧**同一个拼法** ——
 /// 拼法漂移的后果见 `KnownHostsFile::get` 的文档:同一台主机占两条记录。
+///
+/// F411:多线路设备取第 1 条线路 —— 各条线路连的是同一台机器,主机指纹相同
+/// (D7),拿哪条查都是同一个结论。
 pub fn host_key_of(s: &SessionRecord) -> String {
     mullion_ssh::known_hosts::host_key_id(&s.connection.host, s.connection.port)
 }
@@ -1284,6 +1287,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 

@@ -1156,7 +1156,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let known = Arc::new(Mutex::new(mullion_ssh::known_hosts::KnownHosts::new()));
         let dial = mullion_ssh::tunnel::TunnelDial {
-            cfg: mullion_ssh::config::SshConfig {
+            routes: mullion_ssh::route_pick::single(mullion_ssh::config::SshConfig {
                 host: "127.0.0.1".into(),
                 port: 1,
                 user: "u".into(),
@@ -1165,7 +1165,8 @@ mod tests {
                 rows: 24,
                 term: "xterm-256color".into(),
                 hops: Vec::new(),
-            },
+            }),
+            ledger: Default::default(),
             first_policy: Arc::new(mullion_ssh::known_hosts::TofuAccept::new(known.clone())),
             retry_policy: Arc::new(mullion_ssh::known_hosts::TofuAccept::new(known)),
         };

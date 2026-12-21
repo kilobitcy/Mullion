@@ -14,3 +14,9 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
             .expect("tokio 运行时建不起来")
     })
 }
+
+/// F411:进程级首跳账本(D6 降级 + 两级共用探测),与桌面同一份逻辑。
+pub(crate) fn ledger() -> &'static mullion_ssh::route_pick::Ledger {
+    static L: OnceLock<mullion_ssh::route_pick::Ledger> = OnceLock::new();
+    L.get_or_init(Default::default)
+}

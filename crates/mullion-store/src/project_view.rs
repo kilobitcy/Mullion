@@ -72,6 +72,8 @@ fn visible_fields<'a>(
         if let Some(s) = sessions.iter().find(|s| s.id == *id) {
             out.push(s.identity.name.as_str());
             out.push(s.connection.host.as_str());
+            // F411:多线路设备的其余线路主机也进可见字段。
+            out.extend(s.routes.iter().map(|r| r.host.as_str()));
         }
     }
     out
@@ -456,7 +458,25 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
+    }
+
+    /// F411:节点是多线路设备时,按任一条线路的主机都找得到这个项目。
+    ///
+    /// 自证会变红:删掉 `visible_fields` 里收 `s.routes` 的那一行。
+    #[test]
+    fn a_project_is_found_by_any_route_host_of_its_nodes_f411() {
+        let p = pr("活", "/srv", &[1]);
+        let mut s = sess(1, "n", "a.example");
+        s.routes.push(crate::Route {
+            label: None,
+            host: "203.0.113.77".into(),
+            port: 22,
+            network: Default::default(),
+        });
+        assert!(visible_fields(&p, &[s]).contains(&"203.0.113.77"));
     }
 
     fn pr(name: &str, dir: &str, nodes: &[u64]) -> crate::ProjectRecord {

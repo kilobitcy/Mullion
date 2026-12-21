@@ -1103,6 +1103,8 @@ mod tunnel_ui_tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 
@@ -2480,6 +2482,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         };
         let sessions = vec![rec(1, "a"), rec(2, "b")];
         let key = |k: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
@@ -3540,6 +3544,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }];
         let groups: Vec<GroupRecord> = Vec::new();
         let mut ui_state = UiState {

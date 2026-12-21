@@ -7,17 +7,19 @@
 
 use mullion_ssh::config::{AuthMethod, SshConfig};
 use mullion_ssh::hop::Hop;
+use mullion_ssh::route_pick::{first_hop_key, RouteCand};
 use mullion_store::{
     AuthKind, Protocol, ProxyChoice, ResolvedAuth, SessionId, SessionRecord, Vault,
 };
 
-/// 节点 `id` 的完整拨号参数。`Err` 是给人看的原因(已点名节点/跳板)。
-pub(crate) fn dial_config(
+/// 节点 `id` 每条线路的完整拨号参数,按用户顺序。整台不可拨(不在、SFTP、身份
+/// 解析失败)才整体 `Err`(已点名节点);某条线路的跳板/代理坏了只坏那一条。
+pub(crate) fn dial_routes(
     vault: &Vault,
     id: SessionId,
     cols: u16,
     rows: u16,
-) -> Result<SshConfig, String> {
+) -> Result<Vec<RouteCand<SshConfig>>, String> {
     let rec = vault
         .get(id)
         .ok_or_else(|| format!("节点 {} 不在本机数据里,请重新导入", id.0))?;
@@ -29,54 +31,72 @@ pub(crate) fn dial_config(
         .resolve_auth(rec)
         .map_err(|e| format!("「{name}」的认证解析失败:{e}"))?;
     let method = auth_method(&auth).map_err(|why| format!("「{name}」{why}"))?;
-
-    let resolved = vault
-        .resolve_for(id)
+    let paths = vault
+        .route_paths(id)
         .map_err(|e| format!("「{name}」的网络配置解析失败:{e}"))?;
-    let chain = vault
-        .expand_jump_chain(id)
-        .map_err(|e| format!("「{name}」的跳板链解析失败:{e}"))?;
-
-    let mut hops = Vec::new();
-    // 代理排在最前:先出本机网络,才谈得上连跳板。口令只存目标会话级(桌面设计 D4)。
+    // 代理口令只存目标会话级(桌面设计 D4)。
     let proxy_pw = vault.secret(id).and_then(|s| s.proxy_password.clone());
-    match &resolved.proxy {
-        None | Some(ProxyChoice::Direct) => {}
-        Some(ProxyChoice::Socks5(ep)) => hops.push(Hop::Socks5 {
-            host: ep.host.clone(),
-            port: ep.port,
-            auth: pair(ep.user.as_deref(), proxy_pw),
-        }),
-        Some(ProxyChoice::HttpConnect(ep)) => hops.push(Hop::HttpConnect {
-            host: ep.host.clone(),
-            port: ep.port,
-            auth: pair(ep.user.as_deref(), proxy_pw),
-        }),
-    }
-    for j in &chain {
-        hops.push(jump_hop(vault, j)?);
-    }
-
-    Ok(SshConfig {
-        host: rec.connection.host.clone(),
-        port: rec.connection.port,
-        user: auth.user.clone(),
-        auth: method,
-        cols,
-        rows,
-        // F211/T2':必须与 sync 登记里按 TERM 匹配的那个名字同源。
-        term: mullion_store::automation::SYNC_TERM.to_string(),
-        hops,
-    })
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            let plan = (|| {
+                let chain = p
+                    .jumps
+                    .map_err(|e| format!("「{name}」的跳板链解析失败:{e}"))?;
+                let mut hops = Vec::new();
+                // 代理排在最前:先出本机网络,才谈得上连跳板。
+                match &p.proxy {
+                    None | Some(ProxyChoice::Direct) => {}
+                    Some(ProxyChoice::Socks5(ep)) => hops.push(Hop::Socks5 {
+                        host: ep.host.clone(),
+                        port: ep.port,
+                        auth: pair(ep.user.as_deref(), proxy_pw.clone()),
+                    }),
+                    Some(ProxyChoice::HttpConnect(ep)) => hops.push(Hop::HttpConnect {
+                        host: ep.host.clone(),
+                        port: ep.port,
+                        auth: pair(ep.user.as_deref(), proxy_pw.clone()),
+                    }),
+                }
+                for j in &chain {
+                    hops.push(jump_hop(vault, j)?);
+                }
+                Ok(SshConfig {
+                    host: p.host.clone(),
+                    port: p.port,
+                    user: auth.user.clone(),
+                    auth: method.clone(),
+                    cols,
+                    rows,
+                    // F211/T2':必须与 sync 登记里按 TERM 匹配的那个名字同源。
+                    term: mullion_store::automation::SYNC_TERM.to_string(),
+                    hops,
+                })
+            })();
+            let key = plan.as_ref().map_or_else(
+                |_: &String| String::new(),
+                |c: &SshConfig| first_hop_key(&c.hops, &c.host, c.port),
+            );
+            RouteCand {
+                label: p.label,
+                key,
+                plan,
+            }
+        })
+        .collect())
 }
 
-/// F304:这条路线经不经代理/跳板(桌面 `AppearanceCache::is_routed` 同判据)。
-/// 解析失败按「经路由」处置:排到后面,轮到它时再由 [`dial_config`] 报出原因。
+/// F304:这台设备经不经代理/跳板(与桌面同走 store 判据:任一线路是直连就不算)。
+/// 找不到记录按「经路由」处置:排到后面,轮到它时再由 [`dial_routes`] 报出原因。
 pub(crate) fn is_routed(vault: &Vault, id: SessionId) -> bool {
-    match vault.resolve_for(id) {
-        Ok(r) => !r.jump.is_empty() || !matches!(r.proxy, None | Some(ProxyChoice::Direct)),
-        Err(_) => true,
-    }
+    let Some(rec) = vault.get(id) else {
+        return true;
+    };
+    let group = rec
+        .identity
+        .group_id
+        .and_then(|g| vault.groups().iter().find(|x| x.id == g));
+    mullion_store::route::is_routed(rec, group)
 }
 
 fn jump_hop(vault: &Vault, rec: &SessionRecord) -> Result<Hop, String> {

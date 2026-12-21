@@ -76,7 +76,10 @@ fn matches(rec: &SessionRecord, needle: &str) -> bool {
         return true;
     }
     let n = needle.to_lowercase();
-    rec.identity.name.to_lowercase().contains(&n) || rec.connection.host.to_lowercase().contains(&n)
+    rec.identity.name.to_lowercase().contains(&n)
+        || rec.connection.host.to_lowercase().contains(&n)
+        // F411:多线路设备的其余线路主机也算。
+        || rec.routes.iter().any(|r| r.host.to_lowercase().contains(&n))
 }
 
 /// 这一帧该列出哪些会话。**顺序来自会话管理器左栏的 `visible_order`**——
@@ -319,6 +322,22 @@ mod tests {
     use crate::theme::MULLION_DARK;
     use mullion_store::{Auth, AuthKind, Connection, Identity};
 
+    /// F411:换节点弹窗的搜索也收全部线路主机。
+    ///
+    /// 自证会变红:删掉 `matches` 里的 `rec.routes` 那一支。
+    #[test]
+    fn search_finds_a_device_by_any_of_its_route_hosts_f411() {
+        let mut rec = rec(1, "A", "a.example", Protocol::Ssh);
+        rec.routes.push(mullion_store::Route {
+            label: None,
+            host: "203.0.113.77".into(),
+            port: 22,
+            network: Default::default(),
+        });
+        assert!(matches(&rec, "113.77"));
+        assert!(!matches(&rec, "999.99"));
+    }
+
     fn rec(id: u64, name: &str, host: &str, proto: Protocol) -> SessionRecord {
         SessionRecord {
             id: SessionId(id),
@@ -341,6 +360,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 

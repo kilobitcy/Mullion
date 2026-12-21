@@ -510,6 +510,8 @@ fn sess(id: u64, name: &str, host: &str, group: Option<GroupId>) -> SessionRecor
         automation: Default::default(),
         sftp: Default::default(),
         last_connected_at: None,
+        route_label: None,
+        routes: Vec::new(),
     }
 }
 

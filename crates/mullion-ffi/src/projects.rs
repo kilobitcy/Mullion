@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mullion_ssh::dial::probe_first_hop;
+use mullion_ssh::config::SshConfig;
+use mullion_ssh::route_pick::{connect_via, reach_any};
 use mullion_ssh::session::connect;
 use mullion_store::project_view::{candidates, rows, Tab};
 use mullion_store::{build_plan, overlay_project, ProjectId, Vault};
@@ -123,36 +124,41 @@ pub fn open_project(
         return Err(FfiError::Storage(crate::hostkey::CORRUPT.into()));
     }
     let rt = runtime();
+    let ledger = crate::runtime::ledger();
+    let probe = |c: SshConfig| mullion_ssh::route_pick::probe_cfg(c, PROBE_BUDGET);
     let mut tried = Vec::new();
     for (i, id) in order.iter().enumerate() {
         let last = i + 1 == order.len();
         let node = vault
             .get(*id)
             .map_or_else(|| format!("节点 {}", id.0), |r| r.identity.name.clone());
-        let cfg = match crate::dial::dial_config(&vault, *id, cols, rows) {
-            Ok(c) => c,
+        let routes = match crate::dial::dial_routes(&vault, *id, cols, rows) {
+            Ok(r) => r,
             Err(why) => {
                 tried.push(why);
                 continue;
             }
         };
-        // F304:最后一条不探 —— 探不探都得拨它,探只是白花 3 秒。
+        // F304:项目层先问「这台有没有一条线路够得着」;最后一个节点不问 —— 没有退路了。
         if !last {
-            if let Err(e) = rt.block_on(probe_first_hop(
-                &cfg.hops,
-                &cfg.host,
-                cfg.port,
-                PROBE_BUDGET,
-            )) {
+            if let Err(e) = rt.block_on(reach_any(routes.clone(), ledger, probe)) {
                 tried.push(format!("「{node}」{e}"));
                 continue;
             }
         }
-        // 够得着之后的失败(认证、主机密钥)就地报错,不换下一条(桌面同口径)。
+        // 设备层选路(30 秒内复用上面的探测);够得着之后的失败(认证、主机密钥)
+        // 就地报错,不换线路也不换节点(桌面同口径)。
         let policy = Arc::new(PhonePolicy::load(Path::new(&vault_dir)));
-        let connected = rt.block_on(connect(&cfg, policy.clone(), Arc::new(|| {})));
-        let (session, rx) = match connected {
-            Ok(v) => v,
+        let connected = rt.block_on(connect_via(routes, ledger, probe, |cfg: SshConfig| {
+            let policy = policy.clone();
+            async move {
+                connect(&cfg, policy, Arc::new(|| {}))
+                    .await
+                    .map(|(s, rx)| (cfg, s, rx))
+            }
+        }));
+        let (cfg, session, rx) = match connected {
+            Ok((_, v)) => v,
             Err(e) => {
                 if let Some(key) = policy.take_pending() {
                     return Ok(OpenOutcome::UnknownHostKey { key });

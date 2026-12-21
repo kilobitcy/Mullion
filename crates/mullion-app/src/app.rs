@@ -51,6 +51,15 @@ macro_rules! mark_ui_dirty {
     }};
 }
 
+/// F411:这次连接实际走的线路。装箱:`UserEvent` 是热路径上的枚举,别让一个
+/// `SshConfig` 撑大所有变体。
+pub struct Via {
+    pub cfg: SshConfig,
+    pub label: String,
+    /// 被跳过的线路,每条「线路名(原因)」。单线路恒空。
+    pub skipped: Vec<String>,
+}
+
 /// app 与「连接建立」异步任务之间的事件(ssh io_task / connect 的 wake、结果经此回送)。
 /// 携带 `SshSession`/`Receiver` 等非 `Copy` 负载,故不能派生 Copy/Clone;两者也未实现
 /// `Debug`,故 `UserEvent` 同样不派生 Debug(winit `ApplicationHandler<T>` 只要求 `T: 'static`)。
@@ -93,6 +102,8 @@ pub enum UserEvent {
         handle: Arc<SshConnection>,
         wants_sftp: bool,
         pty: Option<(SshSession, Receiver<Vec<u8>>)>,
+        /// F411:选中的线路;`HostConn.cfg` 取它。
+        via: Box<Via>,
     },
     /// 异步 connect 失败,已格式化的可操作错误(F6 分类由 `session::connect` 内部给)。
     ///
@@ -158,6 +169,8 @@ pub enum UserEvent {
         handle: Arc<SshConnection>,
         ssh: SshSession,
         rx: Receiver<Vec<u8>>,
+        /// F411:选中的线路;`HostConn.cfg` 取它。
+        via: Box<Via>,
     },
     /// 换节点失败。这块 pane 原样留在旧机器上 —— 用户可以再试一次。
     PaneRehostErr {
@@ -857,17 +870,11 @@ struct PendingRehost {
     pane: PaneId,
     /// 标题条上显示的名字(会话名)。
     label: String,
-    /// `host:port`,标题条副标题用。
-    addr: String,
     session_id: mullion_store::SessionId,
     /// 新节点的登录后命令。**跳过 tmux**——用户拍板的规则,与分屏新开的
     /// pane 一致(见 `automation::pending_for_extra_pane`):多块 pane attach
     /// 同一个 tmux session 会内容镜像。`None` = 这个节点没配自动化。
     plan: Option<crate::automation::PendingAutomation>,
-    /// F128:拨这台**新**机器用的参数,随 `HostConn` 一起存进 `ws.hosts`。
-    /// 不带的话,换过节点的那条连接断线时只剩标签级 `last_cfg` 可取,
-    /// 而那是**最初**那台机器的(见 `HostConn::cfg` 的文档)。
-    cfg: SshConfig,
     /// F188:发起这次拨号的是谁。**在发起那一帧定死**,不能等事件回来再猜
     /// ——「有没有 `PaneState`」不是判据:恢复途中用户完全可能对着同一块
     /// 已经摆成占位态(D6)的 pane 手点换节点。
@@ -1143,6 +1150,9 @@ struct FilesTab {
     sftp_default_remote: Option<String>,
     /// F123:同 `TerminalTab::sftp_home`,文档见那边。
     sftp_home: Option<mullion_ssh::sftp::RemotePath>,
+    /// F411:实际连上的 host:port(多线路设备连的未必是库里第 1 条),
+    /// `host_fingerprint_for` 按它查 known_hosts。
+    connected_to: (String, u16),
 }
 
 /// F37:从 `layout.toml` 恢复出来的**占位标签** —— 一条连接都没建。
@@ -1155,7 +1165,7 @@ struct FilesTab {
 /// 用户按「重连」后走 `spawn_connect`(与会话管理器双击同一条路径),
 /// `ConnectOk` 抵达时**就地**把这个标签替换成真的 `Terminal`/`Files`。
 struct RestoredTab {
-    /// 上次这个标签连的是哪条会话。重连时拿它去 `ssh_config_for`。
+    /// 上次这个标签连的是哪条会话。重连时拿它去 `dial_routes_for`。
     session_id: SessionId,
     /// 上次的分屏树(扁平前序编码,见 `mullion_store::layout`)。重连成功后
     /// 交给 `Workspace::apply_saved_tree` 摆回形状。
@@ -2570,6 +2580,8 @@ pub struct App {
     /// **写入与落盘只在 GUI 线程的意图施加点做**——store 是同步 IO,不该压在
     /// tokio 线程上,而且失败要能落进 `ui.last_error` 给用户看。
     known_hosts: Arc<Mutex<KnownHostsFile>>,
+    /// F411:进程内首跳账本(D6 降级 + 两级共用探测)。所有拨号任务共用这一份。
+    route_ledger: mullion_ssh::route_pick::Ledger,
     /// 正在等用户回答的主机密钥弹窗。`Some` = 弹窗开着、SSH 握手挂起中,
     /// 同时也计入 `window_event` 里的 `modal`(T8:弹窗开着时键盘归 egui)。
     pending_host_key: Option<Box<crate::host_key::HostKeyPrompt>>,
@@ -2990,9 +3002,6 @@ struct DialTicket {
     /// 这次拨的是哪条会话。`None` = CLI 直连(`mullion user@host`),
     /// 没有会话记录可查 —— 书签/默认目录/自动化一律按「没配置」处理。
     session_id: Option<SessionId>,
-    /// 这次连接用的配置。`ConnectOk` 抵达时移交给新标签的
-    /// `TerminalTab::last_cfg`(F35 分屏 `open_pty` 靠它)。
-    cfg: SshConfig,
     /// F40~F44/F141:自动化待决包,见 `PendingAutomationState`。
     automation: PendingAutomationState,
     /// F225①:这次拨号是「从 launcher 打开项目」时,项目的目录。
@@ -3609,6 +3618,7 @@ impl App {
             flashed_since_blur: false,
             proxy,
             known_hosts,
+            route_ledger: Default::default(),
             pending_host_key: None,
             host_key_since: None,
             dials: crate::shell::dial_ledger::DialLedger::default(),
@@ -3782,7 +3792,14 @@ impl App {
         if let Some(cfg) = self.initial.take() {
             // CLI 直连恒是终端态——这条路径没有会话记录可查协议字段。
             // F258:CLI 直连是命令行这一次调用发起的,算用户动作。
-            self.spawn_connect(cfg, false, None, false, None, true);
+            self.spawn_connect(
+                mullion_ssh::route_pick::single(cfg),
+                false,
+                None,
+                false,
+                None,
+                true,
+            );
             return;
         }
         // F368:库打开后自动拉起隧道。**放在 CLI 直连的 `return` 之后**:CLI 是
@@ -5191,7 +5208,7 @@ impl App {
 
     /// F37:占位标签上按了「重连」(或菜单里「全部重连」轮到它)。
     ///
-    /// 走的是**会话管理器双击连接同一条路径**(`dial_plan_for` +
+    /// 走的是**会话管理器双击连接同一条路径**(`dial_routes_for` +
     /// `spawn_connect`),不分叉:分叉出第二条拨号路径意味着代理链/跳板/
     /// 主机密钥/自动化那一整套要维护两份,而它们都已经在那条路上验过。
     ///
@@ -5273,7 +5290,7 @@ impl App {
             mark_ui_dirty!(self.ui_dirty);
             return false;
         };
-        let plan = match self.store.as_ref().map(|s| s.dial_plan_for(session_id)) {
+        let plan = match self.store.as_ref().map(|s| s.dial_routes_for(session_id)) {
             Some(Ok(plan)) => plan,
             Some(Err(e)) => {
                 self.ui.set_error(e.to_string());
@@ -5282,7 +5299,7 @@ impl App {
             }
             None => return false,
         };
-        let (cfg, wants_sftp) = plan;
+        let (routes, wants_sftp) = plan;
         self.pending_restore = Some(PendingRestore {
             tab_id,
             tree,
@@ -5305,7 +5322,7 @@ impl App {
         // F205:会话身份随票走 —— 重连是在**已经有别的连接在途**时最容易被
         // 触发的一条路径,单槽在这里被盖掉的概率最高。
         self.spawn_connect(
-            cfg,
+            routes,
             wants_sftp,
             Some(session_id),
             false,
@@ -9023,6 +9040,17 @@ impl App {
         crate::dragout::start(self._runtime.handle().clone(), client, items);
     }
 
+    /// F411:多线路会话的节点锚点 = 第 1 条线路(`connection`)的 host/port
+    /// (F402 节点键用);单线路/无记录返回 None。
+    fn node_anchor(&self, id: Option<SessionId>) -> Option<(String, u16)> {
+        let id = id?;
+        self.store
+            .as_ref()
+            .and_then(|s| s.list().iter().find(|r| r.id == id))
+            .filter(|r| !r.routes.is_empty())
+            .map(|r| (r.connection.host.clone(), r.connection.port))
+    }
+
     /// F230:这个标签当前连的那台机器在 `known_hosts` 里的指纹。
     ///
     /// **不从 `SshConnection` 上取**:`check_server_key` 算过指纹但没存下来,
@@ -9049,12 +9077,8 @@ impl App {
                 (cfg.host.clone(), cfg.port)
             }
             // `Files` 标签独占自己那条连接(ADR-010),没有 `ws`,也就没有
-            // 「换节点」—— 建它时那条会话记录就是它连的那台。
-            TabContent::Files(_) => {
-                let id = tab.session_id?;
-                let s = self.store.as_ref()?.list().iter().find(|s| s.id == id)?;
-                (s.connection.host.clone(), s.connection.port)
-            }
+            // 「换节点」。取连上时记下的地址:多线路设备连的未必是第 1 条。
+            TabContent::Files(f) => f.connected_to.clone(),
             TabContent::Restored(_) => return None,
         };
         let id = mullion_ssh::known_hosts::host_key_id(&host, port);
@@ -11989,7 +12013,7 @@ impl App {
     /// 往返,这期间用户完全可能去项目管理器把它改了甚至删了。
     fn spawn_connect(
         &mut self,
-        cfg: SshConfig,
+        routes: Vec<mullion_ssh::route_pick::RouteCand<SshConfig>>,
         wants_sftp: bool,
         session_id: Option<SessionId>,
         skip_automation: bool,
@@ -12031,12 +12055,10 @@ impl App {
         // tmux 要么不 attach 要么 attach 到**别的** session —— 灯永远不亮、
         // 访问时间永远不记,而客户端零报错。
         let plan = crate::automation::plan_for_dial(plan, tpl.as_ref(), project);
-        // F205:这次拨号的随行数据整份装票。`cfg` 也在票里 —— 不装的话
-        // 第二次连接后在第一个标签上开分屏,会用上一台主机的 term/尺寸
-        // (F35 的 `open_pty` 靠 `TerminalTab::last_cfg`)。
+        // F205:这次拨号的随行数据整份装票。F411 起选中的 cfg 不在票里,随
+        // `ConnectOk` 带回(`last_cfg` 要的是**实际选中**那条线路的)。
         let dial = self.dials.issue(DialTicket {
             session_id,
-            cfg: cfg.clone(),
             automation: PendingAutomationState {
                 plan,
                 template: tpl,
@@ -12056,39 +12078,47 @@ impl App {
             self.proxy.clone(),
             true,
         ));
+        let ledger = self.route_ledger.clone();
         self._runtime.spawn(async move {
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Wake);
             });
-            let handle = match mullion_ssh::session::establish(&cfg, policy).await {
-                Ok(h) => Arc::new(h),
-                Err(e) => {
-                    let _ = proxy.send_event(UserEvent::ConnectErr(dial, e.to_string()));
-                    return;
-                }
-            };
-            if wants_sftp {
-                let _ = proxy.send_event(UserEvent::ConnectOk {
+            // F411:选路 + 只连一次(握手/认证/主机键失败不换线路,见 `connect_via`)。
+            let r = mullion_ssh::route_pick::connect_via(
+                routes,
+                &ledger,
+                |c| mullion_ssh::route_pick::probe_cfg(c, mullion_ssh::route_pick::PROBE_BUDGET),
+                |cfg| async move {
+                    let handle = Arc::new(
+                        mullion_ssh::session::establish(&cfg, policy)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    );
+                    if wants_sftp {
+                        return Ok((handle, None));
+                    }
+                    let pty = mullion_ssh::session::open_pty(handle.clone(), &cfg, wake)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((handle, Some(pty)))
+                },
+            )
+            .await;
+            let ev = match r {
+                Ok((picked, (handle, pty))) => UserEvent::ConnectOk {
                     dial,
                     handle,
-                    wants_sftp: true,
-                    pty: None,
-                });
-                return;
-            }
-            match mullion_ssh::session::open_pty(handle.clone(), &cfg, wake).await {
-                Ok((ssh, rx)) => {
-                    let _ = proxy.send_event(UserEvent::ConnectOk {
-                        dial,
-                        handle,
-                        wants_sftp: false,
-                        pty: Some((ssh, rx)),
-                    });
-                }
-                Err(e) => {
-                    let _ = proxy.send_event(UserEvent::ConnectErr(dial, e.to_string()));
-                }
-            }
+                    wants_sftp,
+                    pty,
+                    via: Box::new(Via {
+                        cfg: picked.plan,
+                        label: picked.label,
+                        skipped: picked.skipped,
+                    }),
+                },
+                Err(e) => UserEvent::ConnectErr(dial, e.to_string()),
+            };
+            let _ = proxy.send_event(ev);
         });
     }
 
@@ -12106,6 +12136,7 @@ impl App {
         handle: Arc<SshConnection>,
         wants_sftp: bool,
         pty: Option<(SshSession, Receiver<Vec<u8>>)>,
+        via: Via,
     ) {
         // F205:先认票。认不到说明这张票已经被别的结局消费过(或标签早被关掉,
         // 任务被 abort 后事件迟到抵达)—— 宁可整条丢掉,也不能拿别人的身份
@@ -12147,7 +12178,7 @@ impl App {
                 }
             }
         }
-        let cfg = Some(ticket.cfg);
+        let cfg = Some(via.cfg.clone());
         let mut automation = ticket.automation;
         // E2:标签标题优先取会话名,退回 `user@host`(见 `tab_title`
         // 的文档)——过去这里恒取 `user@host`,标签属性弹窗改的名字
@@ -12162,6 +12193,14 @@ impl App {
                 .map(|rec| rec.identity.name.as_str()),
             cfg.as_ref().map(|c| (c.user.as_str(), c.host.as_str())),
         );
+        // F411:跳过了线路就说一声 —— 「为什么这次慢了 3 秒 / 走的是跳板」。
+        // 放在 SFTP 早退之前,SFTP 节点也提示。
+        if !via.skipped.is_empty() {
+            self.ui.set_toast(
+                crate::ui::toast::Kind::Warn,
+                format!("{title}:{} 连不上,改走{}", via.skipped.join(";"), via.label),
+            );
+        }
         // F120:这个标签对应会话在编辑器「SFTP」分节配置的默认目录/书签。
         // 没有 `session_id`(CLI 直连没有会话记录)或 store 里查不到(会话
         // 已被删)都落回全空默认——
@@ -12210,6 +12249,9 @@ impl App {
                     sftp_tasks: Vec::new(),
                     sftp_default_remote: sftp_prefs.default_remote,
                     sftp_home: None,
+                    connected_to: cfg
+                        .as_ref()
+                        .map_or_else(|| (String::new(), 0), |c| (c.host.clone(), c.port)),
                 })),
             );
             self.ui.close_session_manager();
@@ -12264,6 +12306,7 @@ impl App {
             },
             generation,
         );
+        let node_anchor = self.node_anchor(session_id);
         ws.hosts.push(crate::shell::workspace::HostConn {
             label: title.clone(),
             addr: cfg
@@ -12281,6 +12324,7 @@ impl App {
             cfg: cfg.clone(),
             // F298:新连接,从没采过 —— 下一次 tick 立刻采样+取国家。
             stats: Default::default(),
+            node_anchor,
         });
         // F36:每次连接**开一个新标签**,已有的标签原样留着 —— 它们各自
         // 的 SSH 连接一根都不动(spec F36 验收:「切换标签不重连」;守护
@@ -12782,22 +12826,28 @@ impl App {
             .iter()
             .map(|&id| {
                 let plan = store
-                    .dial_plan_for(id)
-                    .map(|(cfg, _)| (cfg.hops, cfg.host, cfg.port))
+                    .dial_routes_for(id)
+                    .map(|(routes, _)| routes)
                     .map_err(|e| e.to_string());
                 (id, label(id), plan)
             })
             .collect();
         self.probing_projects.push(project);
         let proxy = self.proxy.clone();
+        // F411:按设备探 —— 任一线路够得着就算可用,结论进共用账本,
+        // 设备层随后选路时在 30 秒备忘内直接复用。
+        let ledger = self.route_ledger.clone();
         self._runtime.spawn(async move {
-            let (node, skipped) =
-                crate::project::pick_node(probes, last, |(hops, host, port)| async move {
-                    mullion_ssh::dial::probe_first_hop(&hops, &host, port, PROJECT_PROBE_BUDGET)
-                        .await
-                        .map_err(|e| e.to_string())
-                })
-                .await;
+            let (node, skipped) = crate::project::pick_node(probes, last, |routes| {
+                let ledger = ledger.clone();
+                async move {
+                    mullion_ssh::route_pick::reach_any(routes, &ledger, |c| {
+                        mullion_ssh::route_pick::probe_cfg(c, PROJECT_PROBE_BUDGET)
+                    })
+                    .await
+                }
+            })
+            .await;
             let _ = proxy.send_event(UserEvent::ProjectNodePicked {
                 project,
                 target,
@@ -12839,12 +12889,16 @@ impl App {
                         id,
                         label: label(id),
                         plan: store
-                            .dial_plan_for(id)
-                            .map(|(cfg, _)| {
-                                let (h, p) = mullion_ssh::dial::first_tcp_target(
-                                    &cfg.hops, &cfg.host, cfg.port,
-                                );
-                                (format!("{h}:{p}"), (cfg.hops, cfg.host, cfg.port))
+                            .dial_routes_for(id)
+                            .map(|(routes, _)| {
+                                // 缓存键 = 这台设备全部线路的首跳,按序拼起来:两个项目
+                                // 共用同一台设备时本次恢复只探一次(F317)。
+                                let key = routes
+                                    .iter()
+                                    .map(|r| r.key.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("|");
+                                (key, routes)
                             })
                             .map_err(|e| e.to_string()),
                     })
@@ -12864,11 +12918,16 @@ impl App {
         }
         self.restore_probing = Some(probing);
         let proxy = self.proxy.clone();
+        let ledger = self.route_ledger.clone();
         self._runtime.spawn(async move {
-            let picks = crate::project::pick_for_restore(groups, |(hops, host, port)| async move {
-                mullion_ssh::dial::probe_first_hop(&hops, &host, port, PROJECT_PROBE_BUDGET)
+            let picks = crate::project::pick_for_restore(groups, move |routes| {
+                let ledger = ledger.clone();
+                async move {
+                    mullion_ssh::route_pick::reach_any(routes, &ledger, |c| {
+                        mullion_ssh::route_pick::probe_cfg(c, PROJECT_PROBE_BUDGET)
+                    })
                     .await
-                    .map_err(|e| e.to_string())
+                }
             })
             .await;
             let _ = proxy.send_event(UserEvent::RestoreNodesPicked { tab_id, picks });
@@ -13055,7 +13114,7 @@ impl App {
             self.ui.set_error("配置库不可用,无法打开项目".to_string());
             return;
         };
-        let (cfg, wants_sftp) = match store.dial_plan_for(node) {
+        let (routes, wants_sftp) = match store.dial_routes_for(node) {
             Ok(v) => v,
             Err(e) => {
                 self.ui.set_error(e.to_string());
@@ -13071,7 +13130,7 @@ impl App {
             return;
         }
         // F258:launcher 上点项目是用户当帧的点击。
-        self.spawn_connect(cfg, false, Some(node), false, Some(p), true);
+        self.spawn_connect(routes, false, Some(node), false, Some(p), true);
     }
 
     #[must_use]
@@ -13090,7 +13149,7 @@ impl App {
             self.ui.set_error("配置库不可用,无法换节点".to_string());
             return false;
         };
-        let (cfg, wants_sftp) = match store.dial_plan_for(session) {
+        let (routes, wants_sftp) = match store.dial_routes_for(session) {
             Ok(v) => v,
             Err(e) => {
                 self.ui.set_error(e.to_string());
@@ -13109,7 +13168,7 @@ impl App {
             .list()
             .iter()
             .find(|r| r.id == session)
-            .map_or_else(|| cfg.host.clone(), |r| r.identity.name.clone());
+            .map_or_else(|| format!("#{}", session.0), |r| r.identity.name.clone());
         // F223:打开项目走**含 tmux 的全套 plan**;普通换节点仍跳过 tmux。
         // 照抄 `pending_for_extra_pane` 的话,打开项目会 cd 到目录但永远不
         // attach 项目 tmux,而客户端零报错(见 `pending_for_project` 的文档)。
@@ -13138,10 +13197,8 @@ impl App {
             generation,
             pane,
             label,
-            addr: format!("{}:{}", cfg.host, cfg.port),
             session_id: session,
             plan,
-            cfg: cfg.clone(),
             kind,
         });
         let proxy = self.proxy.clone();
@@ -13151,39 +13208,49 @@ impl App {
             self.proxy.clone(),
             true,
         ));
+        let ledger = self.route_ledger.clone();
         self._runtime.spawn(async move {
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Wake);
             });
-            let handle = match mullion_ssh::session::establish(&cfg, policy).await {
-                Ok(h) => Arc::new(h),
-                Err(e) => {
-                    let _ = proxy.send_event(UserEvent::PaneRehostErr {
-                        generation,
-                        pane,
-                        msg: format!("换节点失败: {e}"),
-                    });
-                    return;
-                }
+            // F411:选路 + 只连一次(握手/认证/主机键失败不换线路,见 `connect_via`)。
+            let r = mullion_ssh::route_pick::connect_via(
+                routes,
+                &ledger,
+                |c| mullion_ssh::route_pick::probe_cfg(c, mullion_ssh::route_pick::PROBE_BUDGET),
+                |cfg| async move {
+                    let handle = Arc::new(
+                        mullion_ssh::session::establish(&cfg, policy)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    );
+                    let (ssh, rx) = mullion_ssh::session::open_pty(handle.clone(), &cfg, wake)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((handle, ssh, rx))
+                },
+            )
+            .await;
+            let ev = match r {
+                Ok((picked, (handle, ssh, rx))) => UserEvent::PaneRehosted {
+                    generation,
+                    pane,
+                    handle,
+                    ssh,
+                    rx,
+                    via: Box::new(Via {
+                        cfg: picked.plan,
+                        label: picked.label,
+                        skipped: picked.skipped,
+                    }),
+                },
+                Err(e) => UserEvent::PaneRehostErr {
+                    generation,
+                    pane,
+                    msg: format!("换节点失败: {e}"),
+                },
             };
-            match mullion_ssh::session::open_pty(handle.clone(), &cfg, wake).await {
-                Ok((ssh, rx)) => {
-                    let _ = proxy.send_event(UserEvent::PaneRehosted {
-                        generation,
-                        pane,
-                        handle,
-                        ssh,
-                        rx,
-                    });
-                }
-                Err(e) => {
-                    let _ = proxy.send_event(UserEvent::PaneRehostErr {
-                        generation,
-                        pane,
-                        msg: format!("换节点失败: {e}"),
-                    });
-                }
-            }
+            let _ = proxy.send_event(ev);
         });
         true
     }
@@ -13200,6 +13267,7 @@ impl App {
         handle: Arc<SshConnection>,
         ssh: SshSession,
         rx: Receiver<Vec<u8>>,
+        via: Via,
     ) {
         // F162:串行队列的闸。**两条路径都要复位**,漏一条队列就永久停在这里,
         // 后面的叶子一个都不会再拨。
@@ -13224,6 +13292,8 @@ impl App {
         // F17:换节点之后回溯行数按**新节点**的会话配置来(同上,
         // 得赶在借出 `ws` 之前算);`pending` 里必有 session_id。
         let scrollback = resolved_scrollback(self.store.as_ref(), Some(pending.session_id));
+        // F411:同样得赶在借出 `ws` 之前算(F402 节点键按设备还是按地址认)。
+        let node_anchor = self.node_anchor(Some(pending.session_id));
         if let Some(ws) = self
             .tabs
             .by_generation_mut(generation)
@@ -13231,17 +13301,18 @@ impl App {
             .map(|t| &mut t.ws)
         {
             ws.hosts.push(crate::shell::workspace::HostConn {
-                label: pending.label,
-                addr: pending.addr,
+                label: pending.label.clone(),
+                addr: format!("{}:{}", via.cfg.host, via.cfg.port),
                 session_id: Some(pending.session_id),
                 handle,
                 tmux_bootstrap: Default::default(),
                 tmux_last_try: None,
                 // F128:拨这台新机器的参数跟着它自己走。落回
                 // `last_cfg` 的话,这条连接断线时会拨回最初那台机器。
-                cfg: Some(pending.cfg),
+                cfg: Some(via.cfg.clone()),
                 // F298:换节点等于新连接,从没采过 —— 下一次 tick 立刻采样+取国家。
                 stats: Default::default(),
+                node_anchor,
             });
             let host_ix = ws.hosts.len() - 1;
             if rehost_pane(
@@ -13272,6 +13343,18 @@ impl App {
             }
         }
         if let Some(sink) = attached {
+            // F411:跳过了线路就说一声(同首次连接的文案)。
+            if !via.skipped.is_empty() {
+                self.ui.set_toast(
+                    crate::ui::toast::Kind::Warn,
+                    format!(
+                        "{}:{} 连不上,改走{}",
+                        pending.label,
+                        via.skipped.join(";"),
+                        via.label
+                    ),
+                );
+            }
             // F402:换节点 = 从旧节点的 Windows 连接里移出,不加入新节点(没有加入入口)。
             self.win_link_leave(generation, &[pane]);
             // F160/F161:换节点作废这块 pane 原来的 attach 意图 —— 必须在
@@ -13584,7 +13667,7 @@ impl App {
             ) {
                 return;
             }
-            // 同步早退(配置库不可用 / dial_plan_for 失败 / SFTP 节点):
+            // 同步早退(配置库不可用 / dial_routes_for 失败 / SFTP 节点):
             // `PaneRehosted`/`PaneRehostErr` 永远不会抵达,闸必须在**这里**
             // 复位,否则队列里这条之后的叶子一个都不会再拨,而且完全静默。
             self.restore_dial_busy = false;
@@ -14681,9 +14764,10 @@ impl App {
         self.adb_ask_changed(|q| q.forget_tunnel(id));
         let store = self.store.as_ref().ok_or("库未打开")?;
         // 隧道**独占**自己的 SSH 连接(ADR-010),所以这里跟点「连接」走的是
-        // 同一个 `ssh_config_for` —— 代理、跳板链一并解析,悬垂引用直接报错。
-        let cfg = store
-            .ssh_config_for(rec.session_id)
+        // 同一个 `dial_routes_for` —— 代理、跳板链一并解析,悬垂引用直接报错;
+        // F411 起每次尝试在监管循环里按线路选路。
+        let (routes, _) = store
+            .dial_routes_for(rec.session_id)
             .map_err(|e| e.to_string())?;
         // 本机 listener 只有 `-L`/`-D` 要。`block_on` 一次 bind:目标是
         // `SocketAddr`,没有 DNS 往返,微秒级返回,换来的是「端口占用」这条
@@ -14825,7 +14909,7 @@ impl App {
         // F401:联动 sshd 的闸。闸在这里而不是勾选处:迁移包/云备份带来的已勾选
         // 配置也得过确认(复核 F3);自动启动一律不拉起(K4,真正的执行入口)。
         //
-        // 位置:上面所有会失败的步骤(`ssh_config_for`/bind)之后、建 sink 之前。
+        // 位置:上面所有会失败的步骤(`dial_routes_for`/bind)之后、建 sink 之前。
         // 从这里到 `insert` 之间没有任何会提前返回的路径(`spawn_tunnel` 不失败),
         // 所以失败路径既不启 sshd 也不发 token;`start()` 自己失败时还没 issue。
         //
@@ -14893,7 +14977,8 @@ impl App {
             mullion_ssh::tunnel::spawn_tunnel_with(
                 forward,
                 mullion_ssh::tunnel::TunnelDial {
-                    cfg,
+                    routes,
+                    ledger: self.route_ledger.clone(),
                     first_policy: first,
                     retry_policy: retry,
                 },
@@ -15399,9 +15484,10 @@ impl ApplicationHandler<UserEvent> for App {
                 handle,
                 wants_sftp,
                 pty,
+                via,
             } => {
                 diag::count_connect(true);
-                self.accept_connect_ok(dial, handle, wants_sftp, pty);
+                self.accept_connect_ok(dial, handle, wants_sftp, pty, *via);
                 // F153:**在分派点推进而不是在 `accept_connect_ok` 里面** ——
                 // 那个函数有多条早退 return(SFTP 标签、缺 pty 的异常路径),
                 // 写在里面会漏掉其中一条,症状是自动拨号连到某个 SFTP 标签
@@ -15530,7 +15616,8 @@ impl ApplicationHandler<UserEvent> for App {
                 handle,
                 ssh,
                 rx,
-            } => self.on_pane_rehosted(generation, pane, handle, ssh, rx),
+                via,
+            } => self.on_pane_rehosted(generation, pane, handle, ssh, rx, *via),
             UserEvent::PaneRehostErr {
                 generation,
                 pane,
@@ -18813,10 +18900,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // 点了又关掉菜单),也不能让它漂到下一次连接上。
                 let skip_automation = std::mem::take(&mut self.ui.connect_skip_automation);
                 if let Some(id) = self.ui.connect_request.take() {
-                    // D1/F50:`dial_plan_for` 多带回 `wants_sftp`——点「连接」
+                    // D1/F50:`dial_routes_for` 多带回 `wants_sftp`——点「连接」
                     // 要靠它决定 `ConnectOk` 抵达时开终端标签还是文件标签。
-                    match self.store.as_ref().map(|s| s.dial_plan_for(id)) {
-                        Some(Ok((cfg, wants_sftp))) => {
+                    match self.store.as_ref().map(|s| s.dial_routes_for(id)) {
+                        Some(Ok((routes, wants_sftp))) => {
                             // 用户主动发起的连接是交互态,不该继承 CLI 直连的
                             // exit(1) 语义(复核 #1)。
                             self.cli_direct = false;
@@ -18826,7 +18913,7 @@ impl ApplicationHandler<UserEvent> for App {
                             // (配置坏了走 Err)压根不发票,自然也带不走它。
                             // F258:双击行/点「连接」按钮,当帧动作。
                             self.spawn_connect(
-                                cfg,
+                                routes,
                                 wants_sftp,
                                 Some(id),
                                 skip_automation,
@@ -20178,9 +20265,14 @@ fn pane_is_connected(p: &PaneState) -> bool {
 /// F402-C2:这条连接的节点键 —— 取拨号参数的**最终一跳**(`cfg` 的 user/host/port;
 /// `hops` 是跳板,不参与)。`cfg == None` 时无法确定节点。
 fn host_node_key(h: &crate::shell::workspace::HostConn) -> Option<String> {
-    h.cfg
-        .as_ref()
-        .map(|c| crate::win_link::node_key(&c.user, &c.host, c.port))
+    h.cfg.as_ref().map(|c| {
+        crate::win_link::node_key_for(
+            h.node_anchor.as_ref().map(|(a, p)| (a.as_str(), *p)),
+            &c.user,
+            &c.host,
+            c.port,
+        )
+    })
 }
 
 /// F402-C3:`(generation, pane)` 所挂连接的节点键 + 展示名(会话名,取不到时 `label`
@@ -21373,8 +21465,8 @@ mod tests {
         tab_has_attention, tab_keeps_template, tab_title, take_next_restore_dial,
         tmux_attach_for_connect, upload_job, user_event_marks_dirty, wind_down, window_title_of,
         AttachCheck, AttachVerdict, DialTicket, HistorySync, Modal, OpFollow, PasteDecision,
-        Reconcile, ReconcileView, RehostKind, RestoredTab, SshConfig, SyncPlan, Tab, TabContent,
-        TerminalTab, TmuxAttach, UserEvent, CLOUD_POLL_MS, DISMISS_EXEMPT, DISMISS_ORDER,
+        Reconcile, ReconcileView, RehostKind, RestoredTab, SyncPlan, Tab, TabContent, TerminalTab,
+        TmuxAttach, UserEvent, CLOUD_POLL_MS, DISMISS_EXEMPT, DISMISS_ORDER,
     };
     use crate::frame::FrameLimiter;
     use crate::reflow::{reflow, ResizeSink};
@@ -29501,12 +29593,12 @@ mod tests {
     }
 
     /// F401:`start_tunnel` 的联动闸。三件事:
-    /// - 闸在所有会失败的步骤(`ssh_config_for`/bind)**之后** —— 否则那些步骤
+    /// - 闸在所有会失败的步骤(`dial_routes_for`/bind)**之后** —— 否则那些步骤
     ///   失败时 sshd 已经起来、token 已经发出,没人 release(泄漏);
     /// - 闸在建 sink **之前** —— sink 捕获的就是这一轮的 token;
     /// - 从 issue 到 `insert` 之间没有提前返回。
     ///
-    /// 自证会变红:把闸挪到 `ssh_config_for` 之前;或在 issue 之后加一个 `return`。
+    /// 自证会变红:把闸挪到 `dial_routes_for` 之前;或在 issue 之后加一个 `return`。
     #[test]
     fn the_host_sshd_gate_runs_after_every_fallible_step_and_before_the_sink() {
         let src = strip_comments(prod_src());
@@ -29521,7 +29613,7 @@ mod tests {
         let sink = pos("let sink: mullion_ssh::tunnel::StateSink");
         let insert = pos("self.tunnels.insert(id, handle, token)");
         assert!(
-            pos(".ssh_config_for(rec.session_id)") < gate
+            pos(".dial_routes_for(rec.session_id)") < gate
                 && st.rfind("bind_local(").unwrap() < gate,
             "闸在会失败的步骤之前:那些步骤失败时 sshd 已起、token 已发,无人 release"
         );
@@ -29742,6 +29834,40 @@ mod tests {
         let first = &args[..args.find(',').unwrap()];
         assert!(first.contains("cfg!(windows)"), "菜单没按平台门住: {first}");
         assert_eq!(src.matches("crate::win_link::menu_state(").count(), 1);
+    }
+
+    /// F411:每处 `HostConn` 构造都按库里的线路数填 `node_anchor`。漏一处的现象:
+    /// 换节点挂上的那条连接仍按地址认节点,同一台设备分裂成两个 Windows 节点。
+    /// 构造发生在借用 `self.tabs` 期间,故先 `let node_anchor = self.node_anchor(..)`
+    /// 再以 `node_anchor,` 填入;三个计数必须相等。
+    ///
+    /// 自证会变红:删掉任一处构造里的 `node_anchor,` 或其 `let` 一行(后者编译即红,
+    /// 前者编译也红;此守护兜的是「改成 `node_anchor: None` 之类字面量」)。
+    #[test]
+    fn every_host_conn_records_whether_its_device_has_several_routes_f411() {
+        let src = strip_comments(prod_src());
+        let n = src.matches("workspace::HostConn {").count();
+        let lets = src.matches("let node_anchor = self.node_anchor(").count();
+        let filled =
+            src.matches("node_anchor,\n").count() + src.matches("node_anchor,\r\n").count();
+        assert!(n >= 2);
+        assert_eq!(n, lets, "HostConn 构造 {n} 处,算 node_anchor 的 {lets} 处");
+        assert_eq!(
+            n, filled,
+            "HostConn 构造 {n} 处,填 node_anchor 的 {filled} 处"
+        );
+    }
+
+    /// F411:文件标签的主机指纹按**实际连上的那条线路**查 known_hosts。查库里
+    /// 第 1 条的话,经第 2 条线路连上的文件标签显示的是另一条记录的指纹。
+    ///
+    /// 自证会变红:把 `TabContent::Files(f)` 那一臂换回查 `s.connection.host`。
+    #[test]
+    fn files_tab_fingerprint_uses_the_address_it_connected_to_f411() {
+        let src = strip_comments(prod_src());
+        let body = body_of(&src, "fn host_fingerprint_for(");
+        assert!(body.contains("f.connected_to"), "{body}");
+        assert!(!body.contains("connection.host"), "{body}");
     }
 
     /// F402-C3 守护 5:`win_node_of` 与 `start_win_open` 的节点键都走 `host_node_key`。
@@ -31351,7 +31477,7 @@ mod tests {
     }
 
     /// F162:串行闸必须在**同步早退**路径上也复位。`spawn_rehost_on` 有几条
-    /// 根本不发异步任务的早退(配置库不可用 / `dial_plan_for` 失败 / SFTP
+    /// 根本不发异步任务的早退(配置库不可用 / `dial_routes_for` 失败 / SFTP
     /// 节点),那时 `PaneRehosted`/`PaneRehostErr` 永远不会抵达 —— 闸不在这里
     /// 复位,队列里这条之后的叶子一个都不会再拨,而且完全静默。
     ///
@@ -35263,18 +35389,60 @@ mod tests {
         );
     }
 
-    /// F297:一次拨号带的这份随行数据,拿来造票的辅助函数。只有 `cfg` 是
-    /// 真结构体,别的字段测试不关心,用默认值/最简值填。
-    fn test_cfg() -> SshConfig {
-        SshConfig {
-            host: "h".into(),
-            port: 22,
-            user: "u".into(),
-            auth: mullion_ssh::config::AuthMethod::Password("x".into()),
-            cols: 80,
-            rows: 24,
-            term: "xterm-256color".into(),
-            hops: Vec::new(),
+    /// F411:首次连接在**任务内**选路,且只经 `connect_via` 连一次 —— 选中的那份
+    /// cfg 随 `ConnectOk` 带回。在 GUI 线程里先挑好一条再交进任务的话,探测会卡住
+    /// 事件循环(T3/T7)。
+    ///
+    /// 自证会变红:把 `connect_via(` 换成直接 `establish(&cfg, ..)`。
+    #[test]
+    fn first_connect_picks_the_route_inside_the_task_f411() {
+        let body = body_of(prod_src(), "fn spawn_connect(");
+        assert!(body.contains("route_pick::connect_via("), "{body}");
+        assert!(
+            body.contains("self.route_ledger.clone()"),
+            "没共用账本:{body}"
+        );
+        assert!(
+            !body.contains("probe_first_hop"),
+            "探针要经 route_pick::probe_cfg"
+        );
+    }
+
+    /// F411:落地用**选中的**那份 cfg,不是票里预设的。用错的现象:经跳板连上的
+    /// 标签,标题条/重连/F402 全按直连那条地址算。
+    #[test]
+    fn connect_ok_lands_with_the_route_that_was_actually_dialed_f411() {
+        let body = body_of(prod_src(), "fn accept_connect_ok(");
+        assert!(body.contains("via.cfg"), "{body}");
+        assert!(!body.contains("ticket.cfg"), "{body}");
+    }
+
+    /// F411:换节点/恢复叶子同样在任务内选路,挂上的 `HostConn` 用选中的线路。
+    ///
+    /// 自证会变红:把 `spawn_rehost_on` 里的 `connect_via(` 换回 `establish(&cfg`;
+    /// 或在 `on_pane_rehosted` 里改回 `pending.cfg`。
+    #[test]
+    fn rehost_picks_the_route_inside_the_task_and_lands_with_it_f411() {
+        let body = body_of(prod_src(), "fn spawn_rehost_on(");
+        assert!(body.contains("route_pick::connect_via("), "{body}");
+        assert!(body.contains("self.route_ledger.clone()"), "{body}");
+        let landed = body_of(prod_src(), "fn on_pane_rehosted(");
+        assert!(landed.contains("via.cfg"), "{landed}");
+        assert!(!landed.contains("pending.cfg"), "{landed}");
+    }
+
+    /// F411:项目层(F304/F317)按**设备**探:任一线路够得着就算这台可用,结论进
+    /// 共用账本 —— 设备层随后选路时直接复用,同一首跳一次打开/一次恢复只探一次。
+    ///
+    /// 自证会变红:把 `reach_any(` 换回 `probe_first_hop(`;或不传 `route_ledger`。
+    #[test]
+    fn project_level_probes_ask_whether_any_route_of_the_device_reaches_f411() {
+        for sig in ["fn spawn_project_probe(", "fn spawn_restore_probe("] {
+            let body = body_of(prod_src(), sig);
+            assert!(body.contains("route_pick::reach_any("), "{sig}:{body}");
+            assert!(body.contains("self.route_ledger.clone()"), "{sig}:{body}");
+            assert!(body.contains("dial_routes_for("), "{sig}:{body}");
+            assert!(!body.contains("probe_first_hop("), "{sig}:{body}");
         }
     }
 
@@ -35287,7 +35455,6 @@ mod tests {
     fn dialing_tables_count_user_clicks_only_and_projects_do_not_leak_into_sessions() {
         let t = |s: u64, p: Option<u64>, user: bool| DialTicket {
             session_id: Some(SessionId(s)),
-            cfg: test_cfg(),
             automation: Default::default(),
             project_dir: None,
             user_initiated: user,
@@ -35588,10 +35755,12 @@ mod tests {
             .nth(1)
             .expect("找不到 spawn_connect 里的 wants_sftp 分支");
         let wants_sftp_branch = &after_if[..after_if
-            .find("\n            }\n")
+            .find("\n                    }\n")
             .expect("找不到 wants_sftp 分支的结尾(if 块本身的闭括号)")];
+        // F411:分支搬进了 `connect_via` 的连接闭包里,早退写成 `return Ok(..)`
+        // (不再是发事件后 `return;`),语义同:不往下掉到 `open_pty`。
         assert!(
-            wants_sftp_branch.contains("return;"),
+            wants_sftp_branch.contains("return Ok("),
             "spawn_connect 的 wants_sftp 分支没有 return —— 会继续往下掉到 \
              open_pty,给 SFTP 节点多开一趟根本用不上的 shell 握手"
         );
@@ -38159,7 +38328,7 @@ mod tests {
     /// 重连就会拨到一个他没同意过的地方去;会话被删掉时更是直接连不上。
     /// 理由同 `PendingRehost` / `automation_template`。
     ///
-    /// 自证会变红:把 `spawn_reconnect` 里取 cfg 那句换成 `store.dial_plan_for(..)`。
+    /// 自证会变红:把 `spawn_reconnect` 里取 cfg 那句换成 `store.dial_routes_for(..)`。
     ///
     /// 锚点拆开拼(`concat!`):写成完整字面量的话,`fn_body` 在 0 处真实定义时
     /// 会退化成匹配测试自己这行代码,把自己的函数体(而非生产代码)当成
@@ -38169,7 +38338,7 @@ mod tests {
         let src = include_str!("app.rs");
         let body = fn_body(src, concat!("    fn ", "spawn_reconnect("));
         assert!(
-            !body.contains("dial_plan_for"),
+            !body.contains("dial_routes_for"),
             "重连回头查库了 —— 见 PendingRehost 的文档"
         );
         assert!(

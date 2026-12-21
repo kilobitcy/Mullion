@@ -196,6 +196,10 @@ pub struct HostConn {
     /// pane 共享一份 —— 同一台机器开三块 pane 不该采三遍。后台 task 写、
     /// 事件循环读,见 `node_stats::StatsCell`。
     pub stats: crate::node_stats::StatsCell,
+    /// F411:多线路设备时 = 库里第 1 条线路的 host/port(连上那一刻取);
+    /// None = 单线路或快速连接,按实连地址认。F402 节点键据此锚定
+    /// (见 `win_link::node_key_for`)。
+    pub node_anchor: Option<(String, u16)>,
 }
 
 /// 一个分屏的全部运行时状态。

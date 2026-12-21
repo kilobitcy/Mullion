@@ -16,6 +16,7 @@ pub mod known_hosts;
 pub mod layout;
 pub mod localtime;
 pub mod master_key;
+pub mod merge;
 pub mod migrate;
 pub mod model;
 pub mod network;
@@ -24,6 +25,7 @@ pub mod portable;
 pub mod presence;
 pub mod project;
 pub mod project_view;
+pub mod route;
 pub mod search;
 pub mod secrets_file;
 pub mod settings;
@@ -62,6 +64,7 @@ pub use layout::{
 #[cfg(not(target_os = "android"))]
 pub use master_key::KeyringSource;
 pub use master_key::{InMemoryKey, MasterKeySource};
+pub use merge::{DroppedField, MergePlan, MergeRefusal};
 pub use migrate::{migrate_v1, SchemaProbe};
 pub use model::{
     AppearancePrefs, AuthKind, ColorSpec, ColorTarget, Connection, GroupId, IconKind, IconSpec,
@@ -85,6 +88,7 @@ pub use project::{
     can_join, overlay_project, project_tmux_name, validate as validate_project, Memo, ProjectId,
     ProjectIssue, ProjectRecord, SameMachine, TmuxNameOwner,
 };
+pub use route::{Route, RouteIssue};
 pub use secrets_file::Scheme;
 pub use settings::{LogLevel, Settings, CURRENT_SETTINGS_SCHEMA, MAX_FONT_PT, MIN_FONT_PT};
 pub use sftp::{Bookmark, SftpPrefs};
@@ -94,4 +98,6 @@ pub use tunnel_presence::{
     publish as publish_tunnel_state, read_others as read_other_tunnels,
     remove_own as remove_tunnel_state, sweep as sweep_tunnel_state, OtherTunnel, RemoteTunnelState,
 };
-pub use vault::{CredentialDraft, ResolvedAuth, SessionDraft, TunnelDraft, Unlock, Vault};
+pub use vault::{
+    CredentialDraft, ResolvedAuth, RoutePath, SessionDraft, TunnelDraft, Unlock, Vault,
+};

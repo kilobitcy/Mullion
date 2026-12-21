@@ -415,7 +415,10 @@ pub type StateSink = Arc<dyn Fn(TunnelState) + Send + Sync>;
 /// 后台重连**不可能**弹出模态框(策略里根本没有发弹窗的通路),
 /// 指纹变了也**不可能**被自动接受。
 pub struct TunnelDial {
-    pub cfg: crate::config::SshConfig,
+    /// F411:这台设备的线路候选,按用户顺序。每次尝试(首拨与退避重连)都重新选路。
+    pub routes: Vec<crate::route_pick::RouteCand<crate::config::SshConfig>>,
+    /// 与 app 共用的首跳账本:F368 串行拉起同设备多条隧道时共用一次探测。
+    pub ledger: crate::route_pick::Ledger,
     pub first_policy: Arc<dyn crate::known_hosts::HostKeyPolicy>,
     pub retry_policy: Arc<dyn crate::known_hosts::HostKeyPolicy>,
 }
@@ -558,13 +561,25 @@ pub fn spawn_tunnel_with(
             };
             let dialed = tokio::select! {
                 r = async {
-                    if want_forwarding {
-                        crate::session::establish_forwarding(&dial.cfg, policy)
-                            .await
-                            .map(|(c, rx)| (c, Some(rx)))
-                    } else {
-                        crate::session::establish(&dial.cfg, policy).await.map(|c| (c, None))
-                    }
+                    crate::route_pick::connect_via(
+                        dial.routes.clone(),
+                        &dial.ledger,
+                        |c| crate::route_pick::probe_cfg(c, crate::route_pick::PROBE_BUDGET),
+                        |cfg| async move {
+                            if want_forwarding {
+                                crate::session::establish_forwarding(&cfg, policy)
+                                    .await
+                                    .map(|(c, rx)| (c, Some(rx)))
+                            } else {
+                                crate::session::establish(&cfg, policy)
+                                    .await
+                                    .map(|c| (c, None))
+                            }
+                        },
+                    )
+                    .await
+                    .map(|(_, x)| x)
+                    .map_err(crate::route_pick::RouteError::into_connect_error)
                 } => r,
                 _ = wait_stop(&mut stop_rx) => {
                     on_state(TunnelState::Stopped);
@@ -947,7 +962,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let known = Arc::new(Mutex::new(crate::known_hosts::KnownHosts::new()));
         let dial = TunnelDial {
-            cfg: crate::config::SshConfig {
+            routes: crate::route_pick::single(crate::config::SshConfig {
                 host: "127.0.0.1".into(),
                 port: 1, // 必然 ECONNREFUSED
                 user: "u".into(),
@@ -956,7 +971,8 @@ mod tests {
                 rows: 24,
                 term: "xterm-256color".into(),
                 hops: Vec::new(),
-            },
+            }),
+            ledger: Default::default(),
             first_policy: Arc::new(crate::known_hosts::TofuAccept::new(known.clone())),
             retry_policy: Arc::new(crate::known_hosts::TofuAccept::new(known)),
         };

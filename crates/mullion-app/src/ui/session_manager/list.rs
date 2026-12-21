@@ -144,6 +144,8 @@ pub(crate) fn row_bg(
 /// 高亮还会跟着这一侧的匹配语义脱钩。
 pub(crate) fn matches(rec: &SessionRecord, query: &str) -> bool {
     let mut fields = vec![rec.identity.name.as_str(), rec.connection.host.as_str()];
+    // F411:多线路设备的其余线路主机也搜得到(用户记得住的可能是另一条线路的地址)。
+    fields.extend(rec.routes.iter().map(|r| r.host.as_str()));
     fields.extend(rec.identity.tags.iter().map(String::as_str));
     crate::search::matches_all(query, &fields)
 }
@@ -959,6 +961,22 @@ mod tests {
     use mullion_store::model::{Auth, AuthKind, Connection, Identity, Protocol, SessionRecord};
     use mullion_store::SessionId;
 
+    /// F411:多线路设备按任一条线路的主机都搜得到。
+    ///
+    /// 自证会变红:删掉 `matches` 里收 `rec.routes` 主机的那一行。
+    #[test]
+    fn search_finds_a_device_by_any_of_its_route_hosts_f411() {
+        let mut rec = rec(1, "A", "a.example", &[]);
+        rec.routes.push(mullion_store::Route {
+            label: None,
+            host: "203.0.113.77".into(),
+            port: 22,
+            network: Default::default(),
+        });
+        assert!(matches(&rec, "113.77"));
+        assert!(!matches(&rec, "999.99"));
+    }
+
     fn rec(id: u64, name: &str, host: &str, tags: &[&str]) -> SessionRecord {
         SessionRecord {
             id: SessionId(id),
@@ -981,6 +999,8 @@ mod tests {
             automation: Default::default(),
             sftp: Default::default(),
             last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
         }
     }
 

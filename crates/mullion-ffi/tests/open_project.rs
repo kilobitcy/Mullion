@@ -32,6 +32,11 @@ struct Fixture {
 
 /// `dead_first`:项目第一条节点指向一个没人听的端口(F304 换路)。
 fn fixture(dead_first: bool) -> Fixture {
+    fixture_with(dead_first, false)
+}
+
+/// `one_device`:死地址与活地址是**同一台设备的两条线路**(F411),而非两个节点。
+fn fixture_with(dead_first: bool, one_device: bool) -> Fixture {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (addr, received) = rt.block_on(common::spawn_echo_with_banner("127.0.0.1:0", b"$ "));
     let mut addrs = vec![addr];
@@ -44,12 +49,17 @@ fn fixture(dead_first: bool) -> Fixture {
     let dir = tmp.path().join("vault").to_string_lossy().into_owned();
     import_pack(
         dir.clone(),
-        demo_pack::open_pack(
-            &addrs
+        {
+            let a = addrs
                 .iter()
                 .map(|a| (a.ip().to_string(), a.port()))
-                .collect::<Vec<_>>(),
-        ),
+                .collect::<Vec<_>>();
+            if one_device {
+                demo_pack::open_pack_one_device(&a)
+            } else {
+                demo_pack::open_pack(&a)
+            }
+        },
         demo_pack::DEMO_PASSWORD.into(),
         KEY.to_vec(),
     )
@@ -58,7 +68,10 @@ fn fixture(dead_first: bool) -> Fixture {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, demo_pack::DEMO_PROJECT);
     assert_eq!(rows[0].last_opened, "从未打开");
-    assert_eq!(rows[0].nodes, addrs.len() as u32);
+    assert_eq!(
+        rows[0].nodes,
+        if one_device { 1 } else { addrs.len() } as u32
+    );
     Fixture {
         _rt: rt,
         _tmp: tmp,
@@ -151,6 +164,16 @@ fn a_dead_first_node_falls_over_to_the_next_one() {
     let fx = fixture(true);
     let (t, node, rx) = open_trusting(&fx);
     assert_eq!(node, "节点2");
+    assert!(wait_until(&rx, || sent(&fx).contains("tmux has-session")));
+    t.disconnect();
+}
+
+/// F411:手机端读懂 schema 16 的多线路设备,第 1 条线路首跳不通时走第 2 条。
+#[test]
+fn a_dead_first_route_falls_over_to_the_next_route_of_the_same_device() {
+    let fx = fixture_with(true, true);
+    let (t, node, rx) = open_trusting(&fx);
+    assert_eq!(node, "节点1", "同一台设备,不是换节点");
     assert!(wait_until(&rx, || sent(&fx).contains("tmux has-session")));
     t.disconnect();
 }
