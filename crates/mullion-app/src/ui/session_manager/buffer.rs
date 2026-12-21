@@ -7,8 +7,7 @@ use std::path::Path;
 
 use mullion_store::{
     AppearancePrefs, Auth, AuthKind, AutomationPrefs, Connection, CredentialId, GroupId, Identity,
-    InlineAuth, NetworkPrefs, Protocol, SecretEntry, SessionDraft, SessionId, SessionRecord,
-    TerminalPrefs,
+    InlineAuth, Protocol, SecretEntry, SessionDraft, SessionId, SessionRecord, TerminalPrefs,
 };
 
 /// 「这条会话的身份从哪来」(F74 设计 D9)。**严格二选一** —— 与
@@ -107,6 +106,14 @@ pub struct EditorBuffer {
     /// 用户切回「自定义」应看到自己刚才配的链,而不是从头再点一遍。
     pub jump_chain: Vec<SessionId>,
     pub jump_mode: JumpModeUi,
+    /// F413-a:选中线路的名称(空 = 自动起名)。和 `host/port/proxy_*/jump_*`
+    /// 一起构成「选中线路的工作副本」。
+    pub route_label: String,
+    /// F413-a:全部线路的快照,顺序即尝试顺序,恒非空。**`route_sel` 那一格可能是旧的**:
+    /// 选中线路的最新内容在工作字段里,读全量必须走 `all_routes_out`。
+    pub routes: Vec<super::routes::RouteForm>,
+    /// 正在编辑第几条。
+    pub route_sel: usize,
 
     // ↓↓↓ 透传字段:UI 目前没有编辑标签/终端偏好/外观偏好的入口(分组自
     // P0-b 起已可编辑,见下方 preserved_group_id 的注),但
@@ -160,7 +167,7 @@ pub struct EditorBuffer {
 
 impl Default for EditorBuffer {
     fn default() -> Self {
-        Self {
+        let mut buf = Self {
             name: String::new(),
             host: String::new(),
             port: "22".to_string(),
@@ -185,6 +192,9 @@ impl Default for EditorBuffer {
             proxy_password_touched: false,
             jump_chain: Vec::new(),
             jump_mode: JumpModeUi::None,
+            route_label: String::new(),
+            routes: Vec::new(),
+            route_sel: 0,
             preserved_group_id: None,
             preserved_tags: Vec::new(),
             tag_input: String::new(),
@@ -199,7 +209,9 @@ impl Default for EditorBuffer {
             sftp_default_local: String::new(),
             sftp_bookmarks: Vec::new(),
             sftp_screenshot_dir: String::new(),
-        }
+        };
+        buf.routes = vec![buf.take_route()];
+        buf
     }
 }
 
@@ -209,8 +221,10 @@ impl Default for EditorBuffer {
 /// 「按过键就算脏」:用户改完又改回来不该弹确认,弹多了用户就条件反射点
 /// 「丢弃」,这个确认也就白设了。三个 `*_touched` 位一起参与比对 ——
 /// 「点进密码框再清空」文本上看不出差别,意图上却是「清除凭据」。
+///
+/// F413-a:比较前先规范化 —— 只是切换选中的线路不算改动。
 pub(crate) fn is_dirty(buf: &EditorBuffer, baseline: &EditorBuffer) -> bool {
-    buf != baseline
+    buf.normalized() != baseline.normalized()
 }
 
 /// F189:这次保存该不该把表单里那张书签表写回库里。
@@ -285,6 +299,9 @@ impl std::fmt::Debug for EditorBuffer {
             .field("proxy_password_touched", &self.proxy_password_touched)
             .field("jump_chain", &self.jump_chain)
             .field("jump_mode", &self.jump_mode)
+            .field("route_label", &self.route_label)
+            .field("routes", &self.routes)
+            .field("route_sel", &self.route_sel)
             .field("preserved_group_id", &self.preserved_group_id)
             .field("preserved_tags", &self.preserved_tags)
             .field("preserved_terminal", &self.preserved_terminal)
@@ -336,8 +353,6 @@ impl EditorBuffer {
     pub(crate) fn from_record(rec: &SessionRecord) -> Self {
         let mut buf = Self {
             name: rec.identity.name.clone(),
-            host: rec.connection.host.clone(),
-            port: rec.connection.port.to_string(),
             protocol: rec.connection.protocol,
             // 引用共享凭据的会话身上没有用户名(F74)—— 留空,由下面的
             // `cred_source` 把表单切到共享档,用户名那行整个不画。
@@ -368,32 +383,14 @@ impl EditorBuffer {
             sftp_screenshot_dir: rec.sftp.screenshot_dir.clone().unwrap_or_default(),
             ..Self::default()
         };
-        match &rec.network.proxy {
-            None => buf.proxy_mode = ProxyModeUi::Inherit,
-            Some(mullion_store::ProxyChoice::Direct) => buf.proxy_mode = ProxyModeUi::Direct,
-            Some(mullion_store::ProxyChoice::Socks5(ep)) => {
-                buf.proxy_mode = ProxyModeUi::Socks5;
-                buf.proxy_host = ep.host.clone();
-                buf.proxy_port = ep.port.to_string();
-                buf.proxy_user = ep.user.clone().unwrap_or_default();
-            }
-            Some(mullion_store::ProxyChoice::HttpConnect(ep)) => {
-                buf.proxy_mode = ProxyModeUi::HttpConnect;
-                buf.proxy_host = ep.host.clone();
-                buf.proxy_port = ep.port.to_string();
-                buf.proxy_user = ep.user.clone().unwrap_or_default();
-            }
-        }
-        // 三态回填。注意 `Some(vec![])` → 「无」而不是「自定义 + 空链」:
-        // 二者写回时等价,但 UI 上「自定义但一跳都没配」是个说不清的中间态。
-        buf.jump_mode = match &rec.network.jump {
-            None => JumpModeUi::Inherit,
-            Some(chain) if chain.is_empty() => JumpModeUi::None,
-            Some(chain) => {
-                buf.jump_chain = chain.iter().map(|j| j.0).collect();
-                JumpModeUi::Custom
-            }
-        };
+        // F413-a:线路(含代理/跳板三态回填)统一走 `RouteForm::from_route`。
+        buf.routes = rec
+            .all_routes()
+            .iter()
+            .map(super::routes::RouteForm::from_route)
+            .collect();
+        buf.route_sel = 0;
+        buf.put_route(buf.routes[0].clone());
         // 公钥会话不回填任何私钥信息:正文是明文凭据,store 不回吐;路径 v5 起
         // 已不存在。UI 靠 `SecretPresence::private_key` 显示「已导入 / 未设置」。
         match rec.auth.as_inline().map(|i| &i.kind) {
@@ -715,6 +712,10 @@ pub struct SaveIntent {
     /// 收藏的目录,点一下「保存」就被旧快照顶掉了,且没有任何提示
     /// (见 `Vault::update` / `Vault::set_bookmarks`)。
     pub bookmarks: Option<Vec<mullion_store::Bookmark>>,
+    /// F413-a:整份线路(第 1 条与 `draft.connection/network` 相同)。
+    /// `apply_save` 在 `update`/`add` 之后用 `set_routes` 写入 —— `Vault::update`
+    /// 不碰 `routes`/`route_label`,不另写的话表单里的线路改动全部静默丢失。
+    pub routes: Vec<mullion_store::route::Route>,
 }
 
 /// F325-b:一次「把内联身份转成共享凭据」的请求。app 事后据此调
@@ -743,10 +744,22 @@ impl std::fmt::Debug for CredentialFromSession {
 ///
 /// 密码认证:密码框留空 → `secret=None`(= 清除已存凭据,留空的语义在 UI 上有提示)。
 /// 公钥认证:`has_passphrase` 由口令框是否非空决定;口令非空才带 `secret`。
-pub(crate) fn build_draft(buf: &EditorBuffer) -> Result<SessionDraft, String> {
-    // 走查 15:端口校验只有一处真源(`validate::port`),UI 上的红字和这里的
-    // 保存拦截判的是同一个函数——否则会出现「红字说没问题、保存又失败」。
-    let port: u16 = super::validate::port(&buf.port).map_err(str::to_string)?;
+///
+/// F413-a:同时返回整份线路。`draft.connection/network` 取**第 1 条**,不是正在
+/// 编辑的那条;线路的校验在 `RouteForm::to_route`。
+pub(crate) fn build_draft(
+    buf: &EditorBuffer,
+) -> Result<(SessionDraft, Vec<mullion_store::route::Route>), String> {
+    build_draft_with(buf, buf.all_routes_out()?)
+}
+
+/// `build_draft` 的本体:线路由调用方给(至少一条,取第 1 条)。测试连接只传
+/// 选中那条,免得别的线路填错时被不相干的错误拦住。
+pub(crate) fn build_draft_with(
+    buf: &EditorBuffer,
+    routes: Vec<mullion_store::route::Route>,
+) -> Result<(SessionDraft, Vec<mullion_store::route::Route>), String> {
+    let first = &routes[0];
     let kind = match buf.auth_kind {
         AuthKindUi::Password => AuthKind::Password,
         AuthKindUi::PublicKey => AuthKind::PublicKey {
@@ -759,43 +772,6 @@ pub(crate) fn build_draft(buf: &EditorBuffer) -> Result<SessionDraft, String> {
     // existing 重算一遍并覆盖 —— 编辑已有会话时以那一次为准。
     let (pw_f, pp_f, proxy_f, key_f) = secret_fields(buf);
     let secret = merge_secret(None, &pw_f, &pp_f, &proxy_f, &key_f);
-    let proxy = match buf.proxy_mode {
-        ProxyModeUi::Inherit => None,
-        ProxyModeUi::Direct => Some(mullion_store::ProxyChoice::Direct),
-        ProxyModeUi::Socks5 | ProxyModeUi::HttpConnect => {
-            let pport: u16 = buf
-                .proxy_port
-                .trim()
-                .parse()
-                .map_err(|_| "代理端口非法,须为 1-65535 的整数".to_string())?;
-            let ep = mullion_store::ProxyEndpoint {
-                host: buf.proxy_host.trim().to_string(),
-                port: pport,
-                user: if buf.proxy_user.trim().is_empty() {
-                    None
-                } else {
-                    Some(buf.proxy_user.trim().to_string())
-                },
-            };
-            Some(if buf.proxy_mode == ProxyModeUi::Socks5 {
-                mullion_store::ProxyChoice::Socks5(ep)
-            } else {
-                mullion_store::ProxyChoice::HttpConnect(ep)
-            })
-        }
-    };
-    // 「无」写 `Some(vec![])` 而不是 `None`:后者是继承,分组一旦配了跳板就会
-    // 被拉回去走跳板 —— 用户选的明明是「无」。
-    let jump = match buf.jump_mode {
-        JumpModeUi::None => Some(Vec::new()),
-        JumpModeUi::Inherit => None,
-        JumpModeUi::Custom => Some(
-            buf.jump_chain
-                .iter()
-                .map(|id| mullion_store::JumpRef(*id))
-                .collect(),
-        ),
-    };
     let mut draft = SessionDraft {
         identity: Identity {
             name: buf.name.trim().to_string(),
@@ -805,8 +781,8 @@ pub(crate) fn build_draft(buf: &EditorBuffer) -> Result<SessionDraft, String> {
             tags: buf.preserved_tags.clone(),
         },
         connection: Connection {
-            host: buf.host.trim().to_string(),
-            port,
+            host: first.host.clone(),
+            port: first.port,
             protocol: buf.protocol,
         },
         auth: match buf.cred_source {
@@ -820,7 +796,7 @@ pub(crate) fn build_draft(buf: &EditorBuffer) -> Result<SessionDraft, String> {
         },
         terminal: buf.preserved_terminal.clone(),
         appearance: buf.preserved_appearance.clone(),
-        network: NetworkPrefs { proxy, jump },
+        network: first.network.clone(),
         automation: buf.preserved_automation.clone(),
         sftp: mullion_store::SftpPrefs {
             default_remote: {
@@ -851,7 +827,7 @@ pub(crate) fn build_draft(buf: &EditorBuffer) -> Result<SessionDraft, String> {
     };
     sync_has_passphrase(&mut draft, secret.as_ref());
     draft.secret = secret;
-    Ok(draft)
+    Ok((draft, routes))
 }
 
 /// 表单 → 可直接粘进终端的 ssh 连接串。**只用非敏感字段** ——
@@ -865,11 +841,47 @@ pub(crate) fn connect_string(buf: &EditorBuffer) -> String {
     }
 }
 
+/// F413-a:跨模块测试共用的造记录函数(只有 `routes.rs` 的测试在用)。
+#[cfg(test)]
+pub(super) mod tests_support {
+    use super::*;
+    use mullion_store::NetworkPrefs;
+
+    /// 一条只有一条线路、自带密码认证的最小会话记录。
+    pub(in crate::ui::session_manager) fn record(name: &str, host: &str) -> SessionRecord {
+        SessionRecord {
+            id: SessionId(1),
+            modified_at: "t".into(),
+            identity: Identity {
+                name: name.into(),
+                note: String::new(),
+                group_id: None,
+                tags: Vec::new(),
+            },
+            connection: Connection {
+                host: host.into(),
+                port: 22,
+                protocol: Protocol::Ssh,
+            },
+            auth: Auth::inline("brain", AuthKind::Password),
+            terminal: TerminalPrefs::default(),
+            appearance: AppearancePrefs::default(),
+            network: NetworkPrefs::default(),
+            automation: AutomationPrefs::default(),
+            sftp: Default::default(),
+            last_connected_at: None,
+            route_label: None,
+            routes: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mullion_store::{
-        ColorSpec, ColorTarget, IconKind, IconSpec, JumpRef, ProxyChoice, ProxyEndpoint,
+        ColorSpec, ColorTarget, IconKind, IconSpec, JumpRef, NetworkPrefs, ProxyChoice,
+        ProxyEndpoint,
     };
 
     /// 本模块绝大多数测试用的是「自带认证」档(`CredSourceUi::Own`),
@@ -942,7 +954,7 @@ mod tests {
         let mut b = buf();
         b.password = "pw".into();
         b.password_touched = true; // ← 新增这一行,模拟用户真的输入过
-        let draft = build_draft(&b).unwrap();
+        let draft = build_draft(&b).unwrap().0;
         assert_eq!(draft.identity.name, "dev");
         assert_eq!(draft.connection.host, "192.0.2.10");
         assert_eq!(draft.connection.port, 22);
@@ -959,7 +971,7 @@ mod tests {
     #[test]
     fn untouched_empty_password_produces_no_secret() {
         let b = buf(); // password 留空
-        let draft = build_draft(&b).unwrap();
+        let draft = build_draft(&b).unwrap().0;
         assert!(draft.secret.is_none(), "留空密码应清除已存凭据");
     }
 
@@ -971,7 +983,7 @@ mod tests {
         b.key_touched = true;
         b.passphrase = "ph".into();
         b.passphrase_touched = true; // ← 新增这一行,模拟用户真的输入过
-        let draft = build_draft(&b).unwrap();
+        let draft = build_draft(&b).unwrap().0;
         match inline_kind(&draft) {
             AuthKind::PublicKey { has_passphrase } => assert!(has_passphrase),
             _ => panic!("应为 PublicKey"),
@@ -986,7 +998,7 @@ mod tests {
     fn pubkey_without_passphrase_has_no_secret() {
         let mut b = buf();
         b.auth_kind = AuthKindUi::PublicKey;
-        let draft = build_draft(&b).unwrap();
+        let draft = build_draft(&b).unwrap().0;
         match inline_kind(&draft) {
             AuthKind::PublicKey { has_passphrase, .. } => assert!(!has_passphrase),
             _ => panic!("应为 PublicKey"),
@@ -1064,7 +1076,7 @@ mod tests {
         };
 
         let editor_buf = EditorBuffer::from_record(&rec);
-        let draft = build_draft(&editor_buf).unwrap();
+        let draft = build_draft(&editor_buf).unwrap().0;
 
         assert_eq!(
             draft.identity.group_id, rec.identity.group_id,
@@ -1127,7 +1139,7 @@ mod tests {
             routes: Vec::new(),
         };
         let buf = EditorBuffer::from_record(&rec);
-        let draft = build_draft(&buf).unwrap();
+        let draft = build_draft(&buf).unwrap().0;
         assert_eq!(draft.network, rec.network, "代理与跳板必须原样往返");
     }
 
@@ -1148,7 +1160,7 @@ mod tests {
             screenshot_dir: Some("/srv/shots".into()),
         };
         let buf = EditorBuffer::from_record(&rec);
-        let draft = build_draft(&buf).unwrap();
+        let draft = build_draft(&buf).unwrap().0;
         assert_eq!(draft.sftp, rec.sftp, "SFTP 默认目录与书签必须原样往返");
     }
 
@@ -1176,7 +1188,7 @@ mod tests {
             screenshot_dir: None,
         };
         let buf = EditorBuffer::from_record(&rec);
-        let draft = build_draft(&buf).expect("表单该能转回草稿");
+        let draft = build_draft(&buf).expect("表单该能转回草稿").0;
         assert_eq!(
             draft.sftp.local_bookmarks.len(),
             1,
@@ -1207,7 +1219,7 @@ mod tests {
             ],
             ..buf()
         };
-        let draft = build_draft(&buf).unwrap();
+        let draft = build_draft(&buf).unwrap().0;
         assert_eq!(
             draft.sftp.bookmarks.len(),
             1,
@@ -1229,10 +1241,11 @@ mod tests {
     fn choosing_no_proxy_writes_explicit_direct_not_inherit() {
         let buf = EditorBuffer {
             port: "22".into(),
+            host: "h".into(),
             proxy_mode: ProxyModeUi::Direct,
             ..EditorBuffer::default()
         };
-        let draft = build_draft(&buf).unwrap();
+        let draft = build_draft(&buf).unwrap().0;
         assert_eq!(
             draft.network.proxy,
             Some(ProxyChoice::Direct),
@@ -1244,10 +1257,11 @@ mod tests {
     fn choosing_inherit_leaves_proxy_unset() {
         let buf = EditorBuffer {
             port: "22".into(),
+            host: "h".into(),
             proxy_mode: ProxyModeUi::Inherit,
             ..EditorBuffer::default()
         };
-        let draft = build_draft(&buf).unwrap();
+        let draft = build_draft(&buf).unwrap().0;
         assert_eq!(draft.network.proxy, None, "「跟随分组」= 不设置");
     }
 
@@ -1259,11 +1273,13 @@ mod tests {
         let mk = |mode| {
             build_draft(&EditorBuffer {
                 port: "22".into(),
+                host: "h".into(),
                 jump_mode: mode,
                 jump_chain: vec![SessionId(2), SessionId(3)],
                 ..EditorBuffer::default()
             })
             .unwrap()
+            .0
             .network
             .jump
         };
@@ -1307,9 +1323,11 @@ mod tests {
         assert_eq!(
             build_draft(&EditorBuffer {
                 port: "22".into(),
+                host: "h".into(),
                 ..EditorBuffer::default()
             })
             .unwrap()
+            .0
             .network
             .jump,
             Some(Vec::new())
@@ -1322,17 +1340,18 @@ mod tests {
     fn switching_away_from_custom_keeps_the_chain_buffer() {
         let mut b = EditorBuffer {
             port: "22".into(),
+            host: "h".into(),
             jump_mode: JumpModeUi::Custom,
             jump_chain: vec![SessionId(2)],
             ..EditorBuffer::default()
         };
         b.jump_mode = JumpModeUi::None;
-        assert_eq!(build_draft(&b).unwrap().network.jump, Some(Vec::new()));
+        assert_eq!(build_draft(&b).unwrap().0.network.jump, Some(Vec::new()));
         assert_eq!(b.jump_chain, vec![SessionId(2)], "缓冲不该被写回逻辑清掉");
 
         b.jump_mode = JumpModeUi::Custom;
         assert_eq!(
-            build_draft(&b).unwrap().network.jump,
+            build_draft(&b).unwrap().0.network.jump,
             Some(vec![JumpRef(SessionId(2))]),
             "切回「自定义」应原样恢复"
         );
@@ -1342,6 +1361,7 @@ mod tests {
     fn proxy_port_must_be_a_valid_number() {
         let buf = EditorBuffer {
             port: "22".into(),
+            host: "h".into(),
             proxy_mode: ProxyModeUi::Socks5,
             proxy_host: "127.0.0.1".into(),
             proxy_port: "abc".into(),
@@ -1360,7 +1380,7 @@ mod tests {
     fn note_is_not_trimmed_when_building_draft() {
         let mut b = buf();
         b.note = "  缩进备注  ".into();
-        let draft = build_draft(&b).unwrap();
+        let draft = build_draft(&b).unwrap().0;
         assert_eq!(
             draft.identity.note, "  缩进备注  ",
             "note 不应被 trim,前后空格属于用户数据"
@@ -1371,8 +1391,12 @@ mod tests {
     /// `EditorBuffer::default()` 的新建路径没被这次修复带偏。
     #[test]
     fn new_session_defaults_have_no_preserved_fields() {
-        let b = EditorBuffer::default();
-        let draft = build_draft(&b).unwrap();
+        // 线路要求主机非空(`RouteForm::to_route`),默认缓冲的主机是空的。
+        let b = EditorBuffer {
+            host: "h".into(),
+            ..EditorBuffer::default()
+        };
+        let draft = build_draft(&b).unwrap().0;
         assert_eq!(draft.identity.group_id, None);
         assert_eq!(draft.identity.tags, Vec::<String>::new());
         assert_eq!(draft.terminal, TerminalPrefs::default());
@@ -1499,7 +1523,7 @@ mod tests {
         let mut buf = buf();
         buf.auth_kind = AuthKindUi::PublicKey;
         // 用户没碰口令框 → 表单是空的
-        let mut draft = build_draft(&buf).expect("build");
+        let mut draft = build_draft(&buf).expect("build").0;
         assert!(
             matches!(
                 inline_kind(&draft),
@@ -2060,7 +2084,7 @@ mod tests {
         b.cred_source = CredSourceUi::Shared;
         b.credential_id = Some(CredentialId(7));
 
-        let draft = build_draft(&b).expect("选好了凭据就该能存");
+        let draft = build_draft(&b).expect("选好了凭据就该能存").0;
         assert_eq!(
             draft.auth,
             Auth::Ref(CredentialId(7)),
@@ -2091,7 +2115,7 @@ mod tests {
         // 用户改了主意,切回「本会话独有」。
         b.cred_source = CredSourceUi::Own;
 
-        let draft = build_draft(&b).expect("切回独有档后应能存");
+        let draft = build_draft(&b).expect("切回独有档后应能存").0;
         let inline = draft.auth.as_inline().expect("独有档应产出内联身份");
         assert_eq!(inline.user, "user", "切来源不该把用户名擦掉");
     }

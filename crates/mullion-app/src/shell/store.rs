@@ -210,6 +210,16 @@ impl SessionStore {
         self.vault.set_bookmarks(id, marks)
     }
 
+    /// F413-a:整份替换线路。校验(认证代理至多一个)在 vault 里,先校验后写。
+    pub fn set_routes(
+        &mut self,
+        id: SessionId,
+        routes: Vec<mullion_store::route::Route>,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        self.vault.set_routes(id, routes, now)
+    }
+
     pub fn groups(&self) -> &[mullion_store::GroupRecord] {
         self.vault.groups()
     }
@@ -456,6 +466,8 @@ impl SessionStore {
             .route_paths(id)?
             .into_iter()
             .map(|p| {
+                // label/key 的唯一来源:与列表副标题(`route_views_for`)共用。
+                let (label, key) = self.route_head(&p);
                 let plan = p
                     .jumps
                     .map_err(StoreOpenError::from)
@@ -473,18 +485,78 @@ impl SessionStore {
                         Ok(cfg)
                     })
                     .map_err(|e| e.to_string());
-                let key = plan.as_ref().map_or_else(
-                    |_| String::new(),
-                    |c| mullion_ssh::route_pick::first_hop_key(&c.hops, &c.host, c.port),
-                );
-                mullion_ssh::route_pick::RouteCand {
-                    label: p.label,
-                    key,
-                    plan,
-                }
+                mullion_ssh::route_pick::RouteCand { label, key, plan }
             })
             .collect();
         Ok((routes, wants_sftp))
+    }
+
+    /// 一条线路的 `(label, 首跳键)`,**只看地址,不碰认证/密文**。拨号候选
+    /// (`dial_routes_for`)与列表副标题(`route_views_for`)共用这一个来源。
+    ///
+    /// 键为空 = 这条线路参数坏(跳板悬空/成环,或某个跳板引用的凭据悬空 ——
+    /// 后者与 `resolve_jumps` 里 `resolve_auth` 的失败条件一致,不物化密文只查存在性)。
+    /// 首跳键仍由 `first_hop_key` 算,这里只拼出一份仅含地址的 hop 列表。
+    fn route_head(&self, p: &mullion_store::RoutePath) -> (String, String) {
+        use mullion_ssh::config::AuthMethod;
+        use mullion_ssh::hop::Hop;
+        let key = match &p.jumps {
+            Err(_) => String::new(),
+            Ok(jumps)
+                if jumps.iter().any(|j| match &j.auth {
+                    mullion_store::Auth::Ref(c) => self.vault.credential(*c).is_none(),
+                    mullion_store::Auth::Inline(_) => false,
+                }) =>
+            {
+                String::new()
+            }
+            Ok(jumps) => {
+                let mut hops = Vec::new();
+                match p.proxy.as_ref() {
+                    Some(mullion_store::ProxyChoice::Socks5(ep)) => hops.push(Hop::Socks5 {
+                        host: ep.host.clone(),
+                        port: ep.port,
+                        auth: None,
+                    }),
+                    Some(mullion_store::ProxyChoice::HttpConnect(ep)) => {
+                        hops.push(Hop::HttpConnect {
+                            host: ep.host.clone(),
+                            port: ep.port,
+                            auth: None,
+                        })
+                    }
+                    Some(mullion_store::ProxyChoice::Direct) | None => {}
+                }
+                for j in jumps {
+                    hops.push(Hop::SshJump {
+                        host: j.connection.host.clone(),
+                        port: j.connection.port,
+                        user: String::new(),
+                        auth: AuthMethod::Agent,
+                    });
+                }
+                mullion_ssh::route_pick::first_hop_key(&hops, &p.host, p.port)
+            }
+        };
+        (p.label.clone(), key)
+    }
+
+    /// F413:列表副标题用的线路视图 `(label, 首跳键, host)`。
+    ///
+    /// 只调 `route_paths` + `route_head`,**不解析身份、不读密文**(不物化口令/私钥),
+    /// 所以缺密码的设备照样有视图。label/key 与 `dial_routes_for` 同一个来源。
+    /// 会话不存在返回 `None`。只在会话库变动时调用,不要每帧调。
+    pub fn route_views_for(&self, id: SessionId) -> Option<Vec<(String, String, String)>> {
+        let paths = self.vault.route_paths(id).ok()?;
+        Some(
+            paths
+                .iter()
+                .map(|p| {
+                    let (label, key) = self.route_head(p);
+                    (label, key, p.host.clone())
+                })
+                .collect(),
+        )
     }
 
     /// 每一跳都解析成「跳板记录 + 它自己的身份」。任何一跳引用的凭据悬空,
@@ -735,6 +807,130 @@ mod tests {
             "键与拨号器首跳同源"
         );
         assert_eq!(cands[0].label, "直连");
+    }
+
+    /// F413:列表副标题的线路视图与拨号候选逐条同源(label/key 相等,host 按线路顺序对齐)。
+    /// 自证会变红:把 `route_views_for` 里的 key 换成 `String::new()` 或打乱 zip 顺序。
+    #[test]
+    fn route_views_match_dial_candidates_one_for_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
+        let mut bastion = draft();
+        bastion.identity.name = "bastion".into();
+        bastion.connection.host = "203.0.113.1".into();
+        let bastion_id = store.add(bastion, "2026-07-31T00:00:00Z");
+        let id = store.add(draft(), "2026-07-31T00:00:00Z");
+        let mut routes = store.vault.get(id).unwrap().all_routes();
+        let net = |n: mullion_store::NetworkPrefs| mullion_store::Route {
+            label: None,
+            host: "198.51.100.20".into(),
+            port: 2222,
+            network: n,
+        };
+        // 经跳板
+        routes.push(net(mullion_store::NetworkPrefs {
+            jump: Some(vec![mullion_store::JumpRef(bastion_id)]),
+            ..Default::default()
+        }));
+        // 经代理
+        routes.push(net(mullion_store::NetworkPrefs {
+            proxy: Some(mullion_store::ProxyChoice::Socks5(
+                mullion_store::ProxyEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 1080,
+                    user: None,
+                },
+            )),
+            ..Default::default()
+        }));
+        // 坏参数(跳板悬空)
+        routes.push(net(mullion_store::NetworkPrefs {
+            jump: Some(vec![mullion_store::JumpRef(mullion_store::SessionId(999))]),
+            ..Default::default()
+        }));
+        store
+            .vault
+            .set_routes(id, routes.clone(), "2026-07-31T00:00:00Z")
+            .unwrap();
+        let (cands, _) = store.dial_routes_for(id).unwrap();
+        let views = store.route_views_for(id).unwrap();
+        assert_eq!(views.len(), 4);
+        assert_eq!(views.len(), cands.len());
+        for ((c, v), r) in cands.iter().zip(&views).zip(&routes) {
+            assert_eq!(c.label, v.0);
+            assert_eq!(c.key, v.1);
+            assert_eq!(r.host, v.2, "host 与线路顺序对齐");
+        }
+        assert!(views[3].1.is_empty(), "坏参数的线路键为空");
+        assert_eq!(views[2].1, "127.0.0.1:1080", "经代理的首跳是代理");
+        assert!(store.route_views_for(SessionId(12345)).is_none());
+    }
+
+    /// F413:跳板引用的凭据悬空 → 拨号侧 `resolve_jumps` 失败,键为空;视图侧
+    /// (不解析身份,只查凭据存在性)必须给出同样的空键。
+    /// 自证会变红:`route_head` 去掉悬空凭据那一支。
+    #[test]
+    fn a_jump_with_a_dangling_credential_has_an_empty_key_on_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
+        let mut bastion = draft();
+        bastion.identity.name = "bastion".into();
+        bastion.auth = Auth::Ref(mullion_store::CredentialId(999));
+        let bastion_id = store.add(bastion, "2026-07-31T00:00:00Z");
+        let mut d = draft();
+        d.network = mullion_store::NetworkPrefs {
+            jump: Some(vec![mullion_store::JumpRef(bastion_id)]),
+            ..Default::default()
+        };
+        let id = store.add(d, "2026-07-31T00:00:00Z");
+        let (cands, _) = store.dial_routes_for(id).unwrap();
+        assert!(cands[0].plan.is_err());
+        assert!(cands[0].key.is_empty());
+        assert!(store.route_views_for(id).unwrap()[0].1.is_empty());
+    }
+
+    /// F413:缺密码的设备 `dial_routes_for` 整台 Err,但列表视图照样有;
+    /// 补上密码后拨号候选的 label/key 与先前的视图逐条相等。跳板引用悬空凭据的线路键为空。
+    /// 自证会变红:`route_views_for` 改回走 `dial_routes_for`;或 `route_head` 去掉悬空凭据判断。
+    #[test]
+    fn route_views_exist_without_a_password_and_agree_once_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            SessionStore::open(dir.path().to_path_buf(), &InMemoryKey([1u8; 32])).unwrap();
+        let mut bastion = draft();
+        bastion.identity.name = "bastion".into();
+        bastion.connection.host = "203.0.113.1".into();
+        let bastion_id = store.add(bastion, "2026-07-31T00:00:00Z");
+        let mut d = draft();
+        d.secret = None; // 缺密码
+        let id = store.add(d, "2026-07-31T00:00:00Z");
+        let mut routes = store.vault.get(id).unwrap().all_routes();
+        routes.push(mullion_store::Route {
+            label: None,
+            host: "198.51.100.20".into(),
+            port: 2222,
+            network: mullion_store::NetworkPrefs {
+                jump: Some(vec![mullion_store::JumpRef(bastion_id)]),
+                ..Default::default()
+            },
+        });
+        store
+            .vault
+            .set_routes(id, routes, "2026-07-31T00:00:00Z")
+            .unwrap();
+        assert!(store.dial_routes_for(id).is_err(), "前提:缺密码整台不可拨");
+        let before = store.route_views_for(id).expect("缺密码也要有视图");
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1].1, "203.0.113.1:22", "经跳板的首跳是跳板");
+        // 补上密码
+        store.update(id, draft(), "2026-07-31T00:00:01Z").unwrap();
+        let (cands, _) = store.dial_routes_for(id).unwrap();
+        for (c, v) in cands.iter().zip(&before) {
+            assert_eq!((&c.label, &c.key), (&v.0, &v.1));
+        }
+        assert_eq!(store.route_views_for(id).unwrap(), before);
     }
 
     #[test]

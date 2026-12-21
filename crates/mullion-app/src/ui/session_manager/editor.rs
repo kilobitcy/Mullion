@@ -148,17 +148,29 @@ pub(super) fn show(
     // 走查 3:名称 + user@host + 端口 + 协议全撞上另一条已存在的会话时提醒一句。
     // **只提醒,不禁用保存** —— 「先存一条一样的、回头改其中一条」是合理用法,
     // 拦下来只会逼用户去改一个假名字再改回来。
+    // F413-a:遍历全部线路的地址;有线路填错时退成只比选中那条的原始输入。
+    let addrs: Vec<(String, u16)> = buf
+        .all_routes_out()
+        .map(|rs| rs.into_iter().map(|r| (r.host, r.port)).collect())
+        .unwrap_or_else(|_| vec![(buf.host.clone(), buf.port.trim().parse().unwrap_or(22))]);
     let duplicate = super::dedupe::duplicate_of(
         &buf.name,
         &buf.user,
-        &buf.host,
-        buf.port.trim().parse().unwrap_or(22),
+        &addrs,
         buf.protocol,
         ui_state.editor_id,
         sessions,
         credentials,
     )
     .is_some();
+    // F413-a:线路层面的问题(端口/主机填错、两个认证代理)在编辑时就挡住保存。
+    let route_issue = buf
+        .preserved_group_id
+        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+        .map_or_else(
+            || super::routes::route_issue(buf, None),
+            |g| super::routes::route_issue(buf, Some(g)),
+        );
     let reason = why(mode, missing, &ui_state.probe);
     // 走查 14:表单跟基线一模一样时,「保存」是个空动作 —— 亮着它只会让用户
     // 反复按、反复怀疑自己有没有存上。
@@ -167,7 +179,7 @@ pub(super) fn show(
     // 那份,永远「不脏」,按 `dirty` 判会把新建这条路整个堵死。
     let unchanged = !dirty && ui_state.editor_id.is_some();
     // 保存被「必填未齐」和「没有改动」挡;拨测在途时仍可保存(它只读表单,不改)。
-    let disable_save = missing.any() || unchanged;
+    let disable_save = missing.any() || unchanged || route_issue.is_some();
     // 保存并连接 / 测试连接 两个原因都挡。
     let disable_connect = !matches!(reason, Disabled::No);
 
@@ -474,7 +486,9 @@ pub(super) fn show(
     };
     // 走查 14:「保存」比其它按钮多一个禁用原因。缺项优先 —— 表单都没填齐时
     // 说「没有需要保存的改动」是在误导。
-    let save_tip = missing_tip.or(unchanged.then_some("没有需要保存的改动"));
+    let save_tip = missing_tip
+        .or(route_issue.as_deref())
+        .or(unchanged.then_some("没有需要保存的改动"));
     // F228:「点了测试连接」这件事在按钮体内只能攒着,不能当场发起 —— 理由见
     // 按钮体内的注释。
     let mut probe_form_snapshot: Option<super::EditorBuffer> = None;
@@ -544,8 +558,8 @@ pub(super) fn show(
                     .stroke(egui::Stroke::NONE)
                     .rounding(rounding);
                     let mut save_connect = false;
-                    let resp = ui.add_enabled(!disable_connect, primary);
-                    if let Some(msg) = tip(&reason) {
+                    let resp = ui.add_enabled(!disable_connect && route_issue.is_none(), primary);
+                    if let Some(msg) = tip(&reason).or_else(|| route_issue.clone()) {
                         resp.clone().on_disabled_hover_text(msg);
                     }
                     save_connect |= resp.clicked();
@@ -610,6 +624,7 @@ pub(super) fn show(
                 presence,
                 focus_name,
                 &mut ui_state.touched,
+                route_issue.as_deref(),
             ),
         });
 
@@ -680,7 +695,7 @@ fn ensure_key_candidates_scanned(
 /// 也不能让陈旧结论在关卡片后复活。
 fn expire_verdict_if_form_changed(ui_state: &mut UiState) {
     let changed = match (ui_state.editor.as_ref(), ui_state.probe_form.as_ref()) {
-        (Some(cur), Some(at_probe)) => super::is_dirty(cur, at_probe),
+        (Some(cur), Some(at_probe)) => super::routes::probe_stale(cur, at_probe),
         _ => false,
     };
     if changed

@@ -17,6 +17,10 @@ use mullion_store::{
     ColorSpec, ColorTarget, GroupRecord, IconKind, IconSpec, PrefsLayer, SessionId, SessionRecord,
 };
 
+use std::time::Instant;
+
+use mullion_ssh::route_pick::Ledger;
+
 use crate::theme;
 
 /// 从 `ResolvedConfig` 摘出来的外观部分。
@@ -27,6 +31,51 @@ use crate::theme;
 pub struct Appearance {
     pub icon: Option<IconSpec>,
     pub color: Option<ColorSpec>,
+}
+
+/// F413-a:一条线路在列表上要用到的全部信息。由 `refresh_appearance` 从
+/// `SessionStore::route_views_for`(取自 `dial_routes_for`,**与拨号同一个来源**)预算,
+/// 每帧只做排序。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteView {
+    pub label: String,
+    /// 首跳键;参数解析失败的线路为空串(拨号时 `pick` 会跳过它)。
+    pub key: String,
+    pub host: String,
+}
+
+/// 这台设备此刻**第一个会去试**的线路。排序调 `Ledger::order_at`(与 `pick` 同一个),
+/// 再跳过键为空的(同 `pick` 跳过 Err plan)。全坏时退回第 1 条。
+pub fn first_candidate<'a>(
+    views: &'a [RouteView],
+    ledger: &Ledger,
+    now: Instant,
+) -> Option<&'a RouteView> {
+    let ordered: Vec<&'a RouteView> = ledger.order_at(
+        views.iter().collect(),
+        |v: &&'a RouteView| v.key.as_str(),
+        now,
+    );
+    ordered
+        .into_iter()
+        .find(|v| !v.key.is_empty())
+        .or_else(|| views.first())
+}
+
+/// 悬停文字。单线路返回 `None`(没有「依次」可言)。措辞对齐项目行的
+/// `candidates_hover_text`(project_row.rs)。
+pub fn try_order_text(views: &[RouteView], ledger: &Ledger, now: Instant) -> Option<String> {
+    if views.len() < 2 {
+        return None;
+    }
+    let ordered: Vec<&RouteView> =
+        ledger.order_at(views.iter().collect(), |v: &&RouteView| v.key.as_str(), now);
+    let line = ordered
+        .iter()
+        .map(|v| format!("{} {}", v.label, v.host))
+        .collect::<Vec<_>>()
+        .join(" → ");
+    Some(format!("依次尝试:{line}\n前一条 3 秒连不上才换下一条"))
 }
 
 /// 这个落点该用什么颜色画,**未转成 `Color32`**。
@@ -72,9 +121,33 @@ pub struct AppearanceCache {
     /// 网络配置);挂在这张表上只因为这里是每条会话跑一遍继承解析、按配置
     /// 变更重建的唯一缓存 —— 启动页每帧给项目排节点要读它,不能每帧现解析。
     routed: std::collections::HashSet<SessionId>,
+    /// F413-a:每台设备的线路视图。只由 `set_routes` 整表替换(`rebuild` 不碰)。
+    routes: HashMap<SessionId, Vec<RouteView>>,
+    /// 与 `App.route_ledger` 是同一份(克隆共享 `Arc`)。
+    ledger: Ledger,
 }
 
 impl AppearanceCache {
+    pub fn attach_ledger(&mut self, ledger: Ledger) {
+        self.ledger = ledger;
+    }
+
+    pub fn set_routes(&mut self, routes: HashMap<SessionId, Vec<RouteView>>) {
+        self.routes = routes;
+    }
+
+    /// 副标题用的主机:第一候选线路的;没有线路视图(凭据悬空等)时 `None`,
+    /// 调用方退回 `connection.host`。每帧调用:只读内存表 + 账本排序,不查 store。
+    pub fn first_host(&self, id: SessionId) -> Option<&str> {
+        let v = self.routes.get(&id)?;
+        first_candidate(v, &self.ledger, Instant::now()).map(|r| r.host.as_str())
+    }
+
+    /// 悬停用的尝试顺序;单线路或无视图为 `None`。
+    pub fn try_order(&self, id: SessionId) -> Option<String> {
+        try_order_text(self.routes.get(&id)?, &self.ledger, Instant::now())
+    }
+
     /// 按当前会话与分组重算全表。
     ///
     /// **层序必须是 `[会话, 分组]`**（`inherit::resolve` 的文档：「调用方负责
@@ -258,6 +331,79 @@ pub fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: &IconSpec, bg: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mullion_ssh::route_pick::RouteCand;
+
+    fn view(label: &str, key: &str, addr: &str) -> RouteView {
+        RouteView {
+            label: label.into(),
+            key: key.into(),
+            host: addr.into(),
+        }
+    }
+
+    /// 无降级:第一候选就是用户排的第 1 条。
+    #[test]
+    fn the_first_candidate_follows_the_user_order() {
+        let l = Ledger::default();
+        let v = [
+            view("直连", "192.0.2.23:22", "192.0.2.23"),
+            view("在家", "127.0.0.1:47317", "127.0.0.1"),
+        ];
+        assert_eq!(
+            first_candidate(&v, &l, Instant::now()).unwrap().label,
+            "直连"
+        );
+    }
+
+    /// **与选路同源**:降级期内的线路排到后面,副标题跟着换;参数坏(键为空)的跳过。
+    /// 用真实的 `pick` 对照,而不是另写一份期望 ——「显示 A、连上 B」靠这条防。
+    #[test]
+    fn the_first_candidate_is_what_pick_would_choose() {
+        let l = Ledger::default();
+        let now = Instant::now();
+        l.note_at("192.0.2.23:22", &Err("超时".into()), now);
+        let v = [
+            view("坏的", "", "x"),
+            view("直连", "192.0.2.23:22", "192.0.2.23"),
+            view("在家", "127.0.0.1:47317", "127.0.0.1"),
+        ];
+        let shown = first_candidate(&v, &l, now).unwrap().label.clone();
+        let cands: Vec<RouteCand<usize>> = v
+            .iter()
+            .enumerate()
+            .map(|(i, x)| RouteCand {
+                label: x.label.clone(),
+                key: x.key.clone(),
+                plan: if x.key.is_empty() {
+                    Err("坏".into())
+                } else {
+                    Ok(i)
+                },
+            })
+            .collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let picked = rt
+            .block_on(mullion_ssh::route_pick::pick(cands, &l, |_| async {
+                Ok(())
+            }))
+            .unwrap();
+        assert_eq!(shown, picked.label);
+        assert_eq!(picked.label, "在家");
+    }
+
+    #[test]
+    fn the_try_order_hover_lists_routes_only_when_there_are_several() {
+        let l = Ledger::default();
+        let one = [view("直连", "a:22", "a")];
+        assert_eq!(try_order_text(&one, &l, Instant::now()), None);
+        let two = [view("直连", "a:22", "a"), view("在家", "b:22", "b")];
+        assert_eq!(
+            try_order_text(&two, &l, Instant::now()).unwrap(),
+            "依次尝试:直连 a → 在家 b\n前一条 3 秒连不上才换下一条"
+        );
+    }
 
     fn colored(hex: &str, targets: &[ColorTarget]) -> Appearance {
         Appearance {

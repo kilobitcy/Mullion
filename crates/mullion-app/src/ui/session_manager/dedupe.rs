@@ -19,16 +19,23 @@ use mullion_store::{display_user, CredentialRecord, GroupRecord, SessionId, Sess
 /// 出现,把它们判成同形等于给一个不存在的视觉冲突加噪音。而「同一台机器
 /// 建一条 SSH + 一条 SFTP」是 D1 明确接受的正常用法。
 ///
-/// F411:多线路设备只比第 1 条线路(`connection`)—— 列表与表单目前只展示、
-/// 只编辑这一条,用户看到的「同形」就是这一条。
+/// F413-a:遍历全部线路(设计 §3)—— 两边的主机集合有交集就算同形。
 fn looks_same(a: &SessionRecord, b: &SessionRecord, credentials: &[CredentialRecord]) -> bool {
     a.identity.name == b.identity.name
         // 比的是**列表上写出来的那个用户名**(F74):引用共享凭据的会话,
         // 用户看到的是凭据里的用户名。拿 `Auth` 本身比,两条引用同一份凭据、
         // 显示完全一样的会话会被判成"不同形",区分信息就不会追加。
         && display_user(&a.auth, credentials) == display_user(&b.auth, credentials)
-        && a.connection.host == b.connection.host
+        && shares_host(a, b)
         && a.connection.protocol == b.connection.protocol
+}
+
+/// 两条记录的线路主机集合是否有交集。
+fn shares_host(a: &SessionRecord, b: &SessionRecord) -> bool {
+    let bs = b.all_routes();
+    a.all_routes()
+        .iter()
+        .any(|ra| bs.iter().any(|rb| ra.host == rb.host))
 }
 
 /// 这份表单是不是跟某条**已存在**的会话重了。返回那条会话的 id。
@@ -42,8 +49,7 @@ fn looks_same(a: &SessionRecord, b: &SessionRecord, credentials: &[CredentialRec
 pub(super) fn duplicate_of(
     name: &str,
     user: &str,
-    host: &str,
-    port: u16,
+    addrs: &[(String, u16)],
     protocol: mullion_store::Protocol,
     editing: Option<SessionId>,
     all: &[SessionRecord],
@@ -51,14 +57,17 @@ pub(super) fn duplicate_of(
 ) -> Option<SessionId> {
     // 比较前 trim:表单里名字末尾多一个空格,存进去在列表上跟没空格的完全
     // 一样,却躲过了重复检测 —— 那正是这条要防的情况。
-    let (name, user, host) = (name.trim(), user.trim(), host.trim());
+    let (name, user) = (name.trim(), user.trim());
     all.iter()
         .find(|r| {
             Some(r.id) != editing
                 && r.identity.name == name
                 && display_user(&r.auth, credentials) == user
-                && r.connection.host == host
-                && r.connection.port == port
+                && r.all_routes().iter().any(|rt| {
+                    addrs
+                        .iter()
+                        .any(|(h, p)| rt.host == h.trim() && rt.port == *p)
+                })
                 && r.connection.protocol == protocol
         })
         .map(|r| r.id)
@@ -187,8 +196,7 @@ mod tests {
             duplicate_of(
                 "prod",
                 "brain",
-                "10.0.0.2",
-                22,
+                &[("10.0.0.2".to_string(), 22)],
                 Protocol::Ssh,
                 None,
                 &all,
@@ -201,8 +209,7 @@ mod tests {
             duplicate_of(
                 "prod",
                 "brain",
-                "10.0.0.1",
-                2222,
+                &[("10.0.0.1".to_string(), 2222)],
                 Protocol::Ssh,
                 None,
                 &all,
@@ -213,17 +220,69 @@ mod tests {
         );
     }
 
+    /// F413-a:第 2 条线路撞上另一条会话的地址,也算重复(设计 §3)。
+    /// 自证会变红:`duplicate_of` 只比第 1 条线路。
+    #[test]
+    fn a_second_route_matching_another_session_counts_as_duplicate() {
+        let other = rec(1, "Brain", "127.0.0.1", 47317);
+        let addrs = [
+            ("192.0.2.23".to_string(), 22u16),
+            ("127.0.0.1".to_string(), 47317u16),
+        ];
+        assert_eq!(
+            duplicate_of(
+                "Brain",
+                "brain",
+                &addrs,
+                Protocol::Ssh,
+                None,
+                std::slice::from_ref(&other),
+                &[]
+            ),
+            Some(other.id)
+        );
+    }
+
+    /// F413-a:另一条会话的**第 2 条线路**与本表单地址相同,同样算重复;
+    /// 列表同形判据也看全部线路的主机。
+    /// 自证会变红:`shares_host` 只比 `connection.host`。
+    #[test]
+    fn routes_beyond_the_first_count_on_the_other_side_too() {
+        let mut other = rec(1, "Brain", "192.0.2.23", 22);
+        other.routes.push(mullion_store::route::Route {
+            label: None,
+            host: "127.0.0.1".into(),
+            port: 47317,
+            network: Default::default(),
+        });
+        let addrs = [("127.0.0.1".to_string(), 47317u16)];
+        assert_eq!(
+            duplicate_of(
+                "Brain",
+                "brain",
+                &addrs,
+                Protocol::Ssh,
+                None,
+                &[other.clone()],
+                &[]
+            ),
+            Some(other.id)
+        );
+        let lone = rec(2, "Brain", "127.0.0.1", 22);
+        assert!(shares_host(&other, &lone));
+        assert!(!shares_host(&other, &rec(3, "Brain", "10.9.9.9", 22)));
+    }
+
     /// 走查 3 的正主:名称 / user@host / 端口 / 协议全一样 —— 用户在列表里
     /// 根本分不出来,存的时候就该提醒。
     #[test]
     fn same_everything_is_a_duplicate() {
-        let all = vec![rec(1, "brain", "192.168.1.23", 22)];
+        let all = vec![rec(1, "brain", "192.0.2.23", 22)];
         assert_eq!(
             duplicate_of(
                 "brain",
                 "brain",
-                "192.168.1.23",
-                22,
+                &[("192.0.2.23".to_string(), 22)],
                 Protocol::Ssh,
                 None,
                 &all,
@@ -236,8 +295,7 @@ mod tests {
             duplicate_of(
                 "brain ",
                 " brain",
-                "192.168.1.23",
-                22,
+                &[("192.0.2.23".to_string(), 22)],
                 Protocol::Ssh,
                 None,
                 &all,
@@ -252,8 +310,7 @@ mod tests {
             duplicate_of(
                 "brain",
                 "brain",
-                "192.168.1.23",
-                22,
+                &[("192.0.2.23".to_string(), 22)],
                 Protocol::Ssh,
                 Some(SessionId(1)),
                 &all,

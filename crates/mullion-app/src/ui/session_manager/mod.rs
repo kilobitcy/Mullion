@@ -28,6 +28,7 @@ mod keys;
 pub(crate) mod keyscan;
 pub(crate) mod list;
 pub(crate) mod reorder;
+pub(crate) mod routes;
 mod tab_badge;
 mod tags;
 pub(crate) mod tunnel_editor;
@@ -831,7 +832,7 @@ pub fn show(
     if let Some(then_connect) = ui_state.save_click.take() {
         if let Some(buf) = ui_state.editor.as_ref() {
             match build_draft(buf) {
-                Ok(draft) => {
+                Ok((draft, routes)) => {
                     let (password, passphrase, proxy_password, private_key) = secret_fields(buf);
                     // F189:书签表只有**真的被动过**才写回去。判据用的就是
                     // 表单自己那条脏基线 —— 没动过时写回去,等于拿编辑器打开
@@ -847,6 +848,7 @@ pub fn show(
                         private_key,
                         then_connect,
                         bookmarks,
+                        routes,
                     });
                     // 保存成功后基线要跟上,否则刚存完就被判成脏。
                     ui_state.editor_baseline = ui_state.editor.clone();

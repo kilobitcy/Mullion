@@ -162,6 +162,7 @@ fn session_row(
     t: &Theme,
     rec: &SessionRecord,
     sub: &str,
+    order: &dyn Fn() -> Option<String>,
     selected: bool,
     appearance: &crate::ui::badge::Appearance,
     query: &str,
@@ -202,10 +203,31 @@ fn session_row(
     // 窄档把名字(以及 `Icons` 档连副标题)全藏了 —— 不补 tooltip,用户就只
     // 剩「挨个点开看」这一条路。`Full` 档不补:那里字都在,再挂一层重复的
     // 悬浮框只会挡住下一行。
+    // F413:`Full` 档只在有多条线路时挂尝试顺序;其余档在原有文字后追加。
+    // `order()`(账本加锁 + 排序 + 拼串)只在悬停时才算,不每帧每行都跑。
     match d {
-        Density::Full => resp,
-        Density::Compact => resp.on_hover_text(sub),
-        Density::Icons => resp.on_hover_text(format!("{name}\n{sub}", name = rec.identity.name)),
+        Density::Full => {
+            if resp.hovered() {
+                match order() {
+                    Some(o) => resp.on_hover_text(o),
+                    None => resp,
+                }
+            } else {
+                resp
+            }
+        }
+        Density::Compact => resp.on_hover_ui(|ui| {
+            ui.label(sub);
+            if let Some(o) = order() {
+                ui.label(o);
+            }
+        }),
+        Density::Icons => resp.on_hover_ui(|ui| {
+            ui.label(format!("{name}\n{sub}", name = rec.identity.name));
+            if let Some(o) = order() {
+                ui.label(o);
+            }
+        }),
     }
 }
 
@@ -798,11 +820,26 @@ fn row(ui: &mut Ui, ui_state: &mut UiState, pending_delete_rendered: &mut bool, 
     // (分组名 / 端口 / 备注首句)。没有重名时 `disambiguate` 返回 `None`,
     // 副标题保持原样 —— 不给每行平白加尾巴。
     let user = mullion_store::display_user(&rec.auth, credentials);
+    // F413:主机取第一候选线路的(与选路同源),没有线路视图退回 `connection.host`。
+    let host = appearance
+        .first_host(rec.id)
+        .unwrap_or(&rec.connection.host);
     let sub = match super::dedupe::disambiguate(rec, sessions, groups, credentials) {
-        Some(extra) => format!("{}@{} · {}", user, rec.connection.host, extra),
-        None => format!("{}@{}", user, rec.connection.host),
+        Some(extra) => format!("{}@{} · {}", user, host, extra),
+        None => format!("{}@{}", user, host),
     };
-    let resp = session_row(ui, t, rec, &sub, selected, a, &ui_state.search, d);
+    let resp = session_row(
+        ui,
+        t,
+        rec,
+        &sub,
+        // F413:多线路设备的尝试顺序(单线路为 `None`)。
+        &|| appearance.try_order(rec.id),
+        selected,
+        a,
+        &ui_state.search,
+        d,
+    );
 
     // F121:行既是拖源也是落点。
     let resp = if drag_on {

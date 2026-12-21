@@ -366,14 +366,18 @@ pub fn session_row_id(id: mullion_store::SessionId) -> egui::Id {
 /// **不追加** `dedupe::disambiguate` 那段区分信息:那是会话管理器的功能,
 /// 而它是 `pub(super)`。启动页这一列是「挑一台机器连上去」,重名的代价是
 /// 多看一眼,不值得为它把那个模块的可见性放开。
+///
+/// F413:主机取**第一候选线路**的(与选路同一个排序,见 `AppearanceCache::first_host`),
+/// 没有线路视图时退回 `connection.host`。
 pub fn session_subtitle(
     r: &SessionRecord,
     credentials: &[mullion_store::CredentialRecord],
+    appearance: &crate::ui::badge::AppearanceCache,
 ) -> String {
     format!(
         "{}@{}",
         mullion_store::display_user(&r.auth, credentials),
-        r.connection.host
+        appearance.first_host(r.id).unwrap_or(&r.connection.host)
     )
 }
 
@@ -461,13 +465,35 @@ fn sessions_column(
             crate::ui::session_manager::list::paint_highlighted(
                 p,
                 egui::pos2(left, rect.top() + 27.0),
-                &session_subtitle(r, cx.lists.credentials),
+                &session_subtitle(r, cx.lists.credentials, cx.lists.appearance),
                 &ui_state.launcher_search,
                 egui::FontId::proportional(11.0),
                 crate::theme::c32(t.fg_muted),
                 t,
                 avail,
             );
+            // F413:多线路设备,悬停副标题列出尝试顺序(同项目行 F304 的热区做法)。
+            let sub_rect = egui::Rect::from_min_size(
+                egui::pos2(left, rect.top() + 27.0),
+                egui::vec2(avail, 15.0),
+            );
+            if resp.hovered()
+                && ui
+                    .ctx()
+                    .pointer_latest_pos()
+                    .is_some_and(|q| sub_rect.contains(q))
+            {
+                if let Some(tip) = cx.lists.appearance.try_order(r.id) {
+                    egui::show_tooltip_at_pointer(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        session_row_id(r.id).with("routes"),
+                        |ui| {
+                            ui.label(tip);
+                        },
+                    );
+                }
+            }
             // F297:在拨的行再点不发第二次连接请求。
             if resp.clicked() && !dialing {
                 // D2:点一行就连。与会话管理器双击行**同一条通道** ——

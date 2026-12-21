@@ -169,6 +169,59 @@ pub(crate) fn note_field_id() -> egui::Id {
     egui::Id::new("mullion_session_note_field")
 }
 
+/// 线路结构世代号:只在重排/删除线路时 +1,用作 TextEdit id 的 salt。
+fn route_gen(ui: &Ui) -> u64 {
+    ui.data(|d| d.get_temp(egui::Id::new("sm_routes_gen")).unwrap_or(0))
+}
+
+fn bump_route_gen(ui: &Ui, generation: u64) -> u64 {
+    let next = generation.wrapping_add(1);
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("sm_routes_gen"), next));
+    next
+}
+
+/// 主机、端口两行(带红字)。单线路时在「基本」网格里,多线路时在「线路」分节里。
+fn host_port_rows(
+    ui: &mut Ui,
+    t: &Theme,
+    buf: &mut EditorBuffer,
+    touched: &mut super::validate::Touched,
+) {
+    required(ui, t, "主机");
+    let host_resp = ui.add(
+        egui::TextEdit::singleline(&mut buf.host).desired_width(field_w(
+            ui.available_width(),
+            FIELD_W_M,
+            0.0,
+        )),
+    );
+    touched.host |= host_resp.lost_focus();
+    ui.end_row();
+    field_error(
+        ui,
+        t,
+        touched.host && buf.host.trim().is_empty(),
+        "主机不能为空",
+    );
+
+    ui.label("端口");
+    let port_resp = ui.add(
+        egui::TextEdit::singleline(&mut buf.port)
+            .hint_text("22")
+            .desired_width(field_w(ui.available_width(), FIELD_W_S, 0.0)),
+    );
+    touched.port |= port_resp.lost_focus();
+    ui.end_row();
+    // 端口的红字不看 `touched`:一个填错的端口就是填错了,跟用户填到
+    // 哪一步无关;而空端口是合法的(落默认 22),压根没有红字可出。
+    field_error(
+        ui,
+        t,
+        super::validate::port(&buf.port).is_err(),
+        "端口要填 1~65535 之间的数字",
+    );
+}
+
 /// `focus_name`:走查 21 的一次性聚焦标志,由调用方 `take()` 后传进来 ——
 /// 刚点「+ 新建」的那一帧把光标放进「名称」框,省用户一次点击。
 #[allow(clippy::too_many_arguments)]
@@ -183,6 +236,7 @@ pub(super) fn basic(
     presence: SecretPresence,
     focus_name: bool,
     touched: &mut super::validate::Touched,
+    route_issue: Option<&str>,
 ) {
     // 页面级游标:整个「连接」页(基本/归类/代理/跳板)共用一个,
     // 见 `section()` 文档注释。
@@ -209,39 +263,9 @@ pub(super) fn basic(
             "会话名称不能为空",
         );
 
-        required(ui, t, "主机");
-        let host_resp = ui.add(
-            egui::TextEdit::singleline(&mut buf.host).desired_width(field_w(
-                ui.available_width(),
-                FIELD_W_M,
-                0.0,
-            )),
-        );
-        touched.host |= host_resp.lost_focus();
-        ui.end_row();
-        field_error(
-            ui,
-            t,
-            touched.host && buf.host.trim().is_empty(),
-            "主机不能为空",
-        );
-
-        ui.label("端口");
-        let port_resp = ui.add(
-            egui::TextEdit::singleline(&mut buf.port)
-                .hint_text("22")
-                .desired_width(field_w(ui.available_width(), FIELD_W_S, 0.0)),
-        );
-        touched.port |= port_resp.lost_focus();
-        ui.end_row();
-        // 端口的红字不看 `touched`:一个填错的端口就是填错了,跟用户填到
-        // 哪一步无关;而空端口是合法的(落默认 22),压根没有红字可出。
-        field_error(
-            ui,
-            t,
-            super::validate::port(&buf.port).is_err(),
-            "端口要填 1~65535 之间的数字",
-        );
+        if buf.routes.len() <= 1 {
+            host_port_rows(ui, t, buf, touched);
+        }
 
         ui.label("协议");
         // D3:只读。可改的话,一条记录会在保存那一刻从当前列表消失、跑到另一
@@ -257,6 +281,108 @@ pub(super) fn basic(
         });
         ui.end_row();
     });
+
+    let group = buf
+        .preserved_group_id
+        .and_then(|gid| groups.iter().find(|g| g.id == gid));
+    let name_of = |id: SessionId| {
+        sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.identity.name.clone())
+    };
+    if buf.routes.len() <= 1 {
+        if ui.button("+ 添加线路").clicked() {
+            buf.add_route();
+            // 「碰过」记录是整表单一份:新线路的空主机不该一出现就挂「必填」红字。
+            touched.host = false;
+        }
+        // 单线路:主机为空/端口错已由 `host_port_rows` 画了红字,不重复;
+        // 两者都没问题时剩下的只可能是代理端口或认证代理冲突,在这里补画。
+        if let Some(msg) = route_issue {
+            if !buf.host.trim().is_empty() && super::validate::port(&buf.port).is_ok() {
+                grid(ui, "sm_route_issue", |ui| field_error(ui, t, true, msg));
+            }
+        }
+    } else {
+        section(ui, t, "会话管理器/右栏", "线路", &mut first);
+        ui.label(
+            egui::RichText::new("顺序即尝试顺序;前一条连不上才试下一条")
+                .color(crate::theme::c32(t.fg_muted)),
+        );
+        // 先 flush,列表才显示工作副本里的最新内容。
+        buf.flush_route();
+        let len = buf.routes.len();
+        // 撤销栈 salt 的世代号,见下面「选中线路的名称」处的说明。
+        let mut generation = route_gen(ui);
+        let (mut pick, mut swap, mut remove) = (None, None, None);
+        for i in 0..len {
+            let text = super::routes::row_text(&buf.routes[i], group, name_of);
+            ui.push_id(("sm_route_row", i), |ui| {
+                ui.horizontal(|ui| {
+                    use crate::ui::icon::{icon_button, Glyph};
+                    let icon_w = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                    let w = field_w(ui.available_width(), FIELD_W_L, 3.0 * icon_w);
+                    if ui
+                        .add_sized(
+                            [w, ui.spacing().interact_size.y],
+                            egui::SelectableLabel::new(i == buf.route_sel, text),
+                        )
+                        .clicked()
+                    {
+                        pick = Some(i);
+                    }
+                    if icon_button(ui, Glyph::ArrowUp, i > 0, "上移(先试)") {
+                        swap = Some((i, i - 1));
+                    }
+                    if icon_button(ui, Glyph::ArrowDown, i + 1 < len, "下移(后试)") {
+                        swap = Some((i, i + 1));
+                    }
+                    if icon_button(ui, Glyph::Cross, true, "删除这条线路") {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        // 变更在遍历后统一施加(同自动化命令列表的理由)。
+        if let Some(i) = pick {
+            buf.select_route(i);
+        }
+        if swap.is_some() || remove.is_some() {
+            // 重排/删除后,同一个下标上是另一条线路了:换世代号,
+            // 旧线路的 TextEdit 撤销栈整体丢弃,不套到顶上来的线路上。
+            generation = bump_route_gen(ui, generation);
+        }
+        if let Some((a, b)) = swap {
+            buf.move_route(a, b);
+        }
+        if let Some(i) = remove {
+            buf.remove_route(i);
+        }
+        if ui.button("+ 添加线路").clicked() {
+            buf.add_route();
+            touched.host = false;
+        }
+        // 多线路:线路层面的问题(带「第 N 条线路」前缀)画在列表下方。
+        if let Some(msg) = route_issue {
+            grid(ui, "sm_route_issue", |ui| field_error(ui, t, true, msg));
+        }
+        // 选中线路的名称 + 主机 + 端口。id 带上 (世代号, route_sel):切换线路
+        // 后撤销栈不能串到另一条线路上;只绑下标的话,删掉选中线路后顶上来的
+        // 那条会继承被删线路的撤销栈(Ctrl+Z 把主机变回别条的旧文本)。
+        ui.push_id(("sm_route_edit", generation, buf.route_sel), |ui| {
+            grid(ui, "sm_route_fields", |ui| {
+                ui.label("线路名称");
+                ui.add(
+                    egui::TextEdit::singleline(&mut buf.route_label)
+                        .hint_text("留空自动起名")
+                        .desired_width(field_w(ui.available_width(), FIELD_W_M, 0.0)),
+                );
+                ui.end_row();
+                host_port_rows(ui, t, buf, touched);
+            });
+        });
+    }
 
     section(ui, t, "会话管理器/右栏", "归类", &mut first);
     grid(ui, "sm_basic_group", |ui| {
@@ -369,18 +495,28 @@ pub(super) fn basic(
     // 代理排在跳板之前:连接路径是 本机 →(代理)→ 第一跳 →…→ 目标主机,
     // 页面自上而下按这个顺序读得通。走查 P1-8 把原「高级」页并到这里 ——
     // 那一页只有一行代理,右侧 70% 是空白。
-    network(ui, t, buf, groups, presence, &mut first);
+    if buf.routes.len() > 1 {
+        let label = super::routes::row_label(&buf.routes[buf.route_sel], group, name_of);
+        ui.label(
+            egui::RichText::new(format!("以下代理与跳板属于:「{label}」"))
+                .color(crate::theme::c32(t.fg_muted)),
+        );
+    }
+    let generation = route_gen(ui);
+    ui.push_id(("sm_route_net", generation, buf.route_sel), |ui| {
+        network(ui, t, buf, groups, presence, &mut first);
 
-    jump(
-        ui,
-        t,
-        buf,
-        groups,
-        sessions,
-        credentials,
-        editing,
-        &mut first,
-    );
+        jump(
+            ui,
+            t,
+            buf,
+            groups,
+            sessions,
+            credentials,
+            editing,
+            &mut first,
+        );
+    });
 }
 
 /// `Color32` → `#rrggbb`。色盘吐的是 `Color32`,库里存的是 hex 文本,
@@ -1970,6 +2106,41 @@ mod tests {
         shapes.iter().find_map(|cs| walk(&cs.shape, needle))
     }
 
+    /// 单线路:不出现线路列表,只多一个「+ 添加线路」(设计 §6「与今天一致」)。
+    #[test]
+    fn a_single_route_session_shows_no_route_list() {
+        let mut buf = EditorBuffer::default();
+        let out = run_basic(&mut buf, &[]);
+        assert!(find_text_pos(&out.shapes, "+ 添加线路").is_some());
+        assert!(find_text_pos(&out.shapes, "顺序即尝试顺序").is_none());
+        assert!(find_text_pos(&out.shapes, "线路名称").is_none());
+    }
+
+    /// 多线路:列出每条(自动标签 + 地址),给出顺序说明和线路名称框。
+    #[test]
+    fn a_multi_route_session_lists_every_route() {
+        let sessions = [sess(9, "跳板机", "10.0.0.9")];
+        let mut buf = EditorBuffer {
+            host: "192.0.2.23".into(),
+            ..Default::default()
+        };
+        buf.add_route();
+        buf.host = "127.0.0.1".into();
+        buf.port = "47317".into();
+        buf.jump_mode = JumpModeUi::Custom;
+        buf.jump_chain = vec![SessionId(9)];
+        buf.select_route(0);
+        let out = run_basic(&mut buf, &sessions);
+        assert!(find_text_pos(&out.shapes, "顺序即尝试顺序").is_some());
+        assert!(find_text_pos(&out.shapes, "192.0.2.23:22").is_some());
+        assert!(find_text_pos(&out.shapes, "127.0.0.1:47317").is_some());
+        assert!(
+            find_text_pos(&out.shapes, "经「跳板机」").is_some(),
+            "自动标签要用跳板名"
+        );
+        assert!(find_text_pos(&out.shapes, "线路名称").is_some());
+    }
+
     /// 抠出本帧画出的所有文本。`find_text_pos` 只回位置,判「有没有说某句话」
     /// 时要的是内容本身。
     fn all_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -2119,6 +2290,7 @@ mod tests {
                 SecretPresence::default(),
                 false,
                 &mut Default::default(),
+                None,
             )
         });
         pages.extend(all_text(&out.shapes));
@@ -2162,6 +2334,7 @@ mod tests {
                 SecretPresence::default(),
                 false,
                 &mut Default::default(),
+                None,
             )
         });
         let texts = all_text(&out.shapes);
@@ -2860,6 +3033,7 @@ mod tests {
                 SecretPresence::default(),
                 false,
                 &mut Default::default(),
+                None,
             );
         })
     }
@@ -2889,6 +3063,7 @@ mod tests {
                     SecretPresence::default(),
                     false,
                     &mut touched,
+                    None,
                 );
             });
             all_text(&out.shapes)
@@ -2941,6 +3116,7 @@ mod tests {
                     SecretPresence::default(),
                     false,
                     &mut Default::default(),
+                    None,
                 );
             });
             all_text(&out.shapes)
@@ -2993,6 +3169,7 @@ mod tests {
                         SecretPresence::default(),
                         false,
                         &mut Default::default(),
+                        None,
                     );
                 });
             })
@@ -3770,6 +3947,7 @@ mod tests {
                         SecretPresence::default(),
                         false,
                         &mut Default::default(),
+                        None,
                     );
                 });
             })
@@ -3979,6 +4157,7 @@ mod tests {
                         SecretPresence::default(),
                         false,
                         &mut Default::default(),
+                        None,
                     );
                 });
             })
@@ -4057,6 +4236,7 @@ mod tests {
                         SecretPresence::default(),
                         false,
                         &mut Default::default(),
+                        None,
                     );
                 });
             })
@@ -4318,6 +4498,7 @@ mod tests {
                                 SecretPresence::default(),
                                 false,
                                 &mut Default::default(),
+                                None,
                             );
                         });
                 },
@@ -4404,6 +4585,7 @@ mod tests {
                 SecretPresence::default(),
                 false,
                 &mut Default::default(),
+                None,
             )
         })
     }

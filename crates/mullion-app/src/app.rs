@@ -11967,12 +11967,36 @@ impl App {
     /// 反过来也不能图省事每帧调:`inherit::resolve` 的文档注释点名了陷阱 T3
     /// (喂数据和重绘没解耦),会话列表每帧几十行,逐行解析就是每秒几千次。
     fn refresh_appearance(&mut self) {
+        // F413:账本与选路共享同一份(克隆只是 `Arc`),每次重算顺手接上,免得漏初始化点。
+        self.appearance.attach_ledger(self.route_ledger.clone());
         match self.store.as_ref() {
             Some(s) => {
                 // `list()` 而不是 `sessions()`——store 的会话访问器叫 `list`。
                 self.appearance.rebuild(s.list(), s.groups());
+                // F413:副标题的线路视图,与拨号同源(`dial_routes_for`)。
+                // 整台设备不可拨(凭据悬空)就不放,列表退回 `connection.host`。
+                let routes = s
+                    .list()
+                    .iter()
+                    .filter_map(|rec| {
+                        let views = s
+                            .route_views_for(rec.id)?
+                            .into_iter()
+                            .map(|(label, key, host)| crate::ui::badge::RouteView {
+                                label,
+                                key,
+                                host,
+                            })
+                            .collect();
+                        Some((rec.id, views))
+                    })
+                    .collect();
+                self.appearance.set_routes(routes);
             }
-            None => self.appearance.rebuild(&[], &[]),
+            None => {
+                self.appearance.rebuild(&[], &[]);
+                self.appearance.set_routes(Default::default());
+            }
         }
     }
 
@@ -14000,7 +14024,7 @@ impl App {
     /// 「缺少凭据」。这一步和 `apply_save` 做的是同一件事。
     fn build_probe_config(&self) -> Result<SshConfig, String> {
         let buf = self.ui.editor.as_ref().ok_or("没有正在编辑的会话")?;
-        let mut draft = crate::ui::session_manager::build_draft(buf)?;
+        let mut draft = buf.probe_draft()?;
         let existing = self
             .ui
             .editor_id
@@ -20828,7 +20852,17 @@ fn apply_save(
         private_key,
         then_connect: _,
         bookmarks,
+        routes,
     } = save;
+
+    // F413-a:先校验再动库。`update` 之后再拒绝的话,内存里已经改了一半、
+    // 而磁盘没写 —— 下一次任何保存都会把那一半带出去。
+    // 分组取**保存之后**的分组,即 `draft.identity.group_id`。
+    let group = draft
+        .identity
+        .group_id
+        .and_then(|g| store.groups().iter().find(|x| x.id == g));
+    mullion_store::route::validate_routes(&routes, group).map_err(|e| format!("保存失败:{e}"))?;
 
     // 先把已存凭据 clone 出来,释放对 store 的不可变借用,下面才能 &mut。
     let existing = editing_id.and_then(|id| store.secret(id)).cloned();
@@ -20847,6 +20881,10 @@ fn apply_save(
             store
                 .update(id, draft, now)
                 .map_err(|e| format!("保存失败:{e}"))?;
+            // F413-a:`update` 不碰 `routes`/`route_label`,整份线路在此写入。
+            store
+                .set_routes(id, routes, now)
+                .map_err(|e| format!("保存失败:{e}"))?;
             // F189:`update` **不碰**书签(它拿到的那份是编辑器打开那一刻的
             // 快照)。表单里那张表真被动过时,才由这一句整份写回去。
             if let Some(marks) = bookmarks {
@@ -20861,6 +20899,9 @@ fn apply_save(
             // 新建这条路径上 `add` 就是整份写入,书签跟着 draft 进去,
             // 不需要(也没有)第二次写。
             let id = store.add(draft, now);
+            store
+                .set_routes(id, routes, now)
+                .map_err(|e| format!("保存失败:{e}"))?;
             store.save().map_err(|e| format!("保存失败:{e}"))?;
             Ok(id)
         }
@@ -36696,7 +36737,9 @@ mod tests {
         let (_dir, mut store) = tmp_store();
         let saved = inline_buf("root", "pw-stored");
         let sid = store.add(
-            crate::ui::session_manager::build_draft(&saved).expect("build"),
+            crate::ui::session_manager::build_draft(&saved)
+                .expect("build")
+                .0,
             "2026-10-12T00:00:00Z",
         );
         let mut reopened = saved.clone();
@@ -36799,7 +36842,9 @@ mod tests {
         saved.passphrase = "pp".into();
         saved.passphrase_touched = true;
         let sid = store.add(
-            crate::ui::session_manager::build_draft(&saved).expect("build"),
+            crate::ui::session_manager::build_draft(&saved)
+                .expect("build")
+                .0,
             "2026-10-12T00:00:00Z",
         );
         let mut reopened = saved.clone();
@@ -36874,7 +36919,9 @@ mod tests {
                 ..Default::default()
             };
             store.add(
-                crate::ui::session_manager::build_draft(&buf).expect("build"),
+                crate::ui::session_manager::build_draft(&buf)
+                    .expect("build")
+                    .0,
                 "2026-08-13T00:00:00Z",
             );
         }
@@ -36910,13 +36957,18 @@ mod tests {
             &mut store,
             crate::ui::session_manager::SaveIntent {
                 editing_id: None,
-                draft: crate::ui::session_manager::build_draft(&first).expect("build"),
+                draft: crate::ui::session_manager::build_draft(&first)
+                    .expect("build")
+                    .0,
                 password: crate::ui::session_manager::SecretField::Set("pw".into()),
                 passphrase: crate::ui::session_manager::SecretField::Clear,
                 proxy_password: crate::ui::session_manager::SecretField::Keep,
                 private_key: crate::ui::session_manager::SecretField::Keep,
                 then_connect: false,
                 bookmarks: None,
+                routes: crate::ui::session_manager::build_draft(&first)
+                    .expect("build")
+                    .1,
             },
             "2026-08-03T00:00:00Z",
         )
@@ -36935,13 +36987,18 @@ mod tests {
             &mut store,
             crate::ui::session_manager::SaveIntent {
                 editing_id: Some(id),
-                draft: crate::ui::session_manager::build_draft(&again).expect("build"),
+                draft: crate::ui::session_manager::build_draft(&again)
+                    .expect("build")
+                    .0,
                 password: crate::ui::session_manager::SecretField::Keep,
                 passphrase: crate::ui::session_manager::SecretField::Clear,
                 proxy_password: crate::ui::session_manager::SecretField::Keep,
                 private_key: crate::ui::session_manager::SecretField::Keep,
                 then_connect: false,
                 bookmarks: None,
+                routes: crate::ui::session_manager::build_draft(&again)
+                    .expect("build")
+                    .1,
             },
             "2026-08-03T00:01:00Z",
         )
@@ -36979,13 +37036,18 @@ mod tests {
         };
         let intent = |id, bookmarks| crate::ui::session_manager::SaveIntent {
             editing_id: id,
-            draft: crate::ui::session_manager::build_draft(&buf).expect("build"),
+            draft: crate::ui::session_manager::build_draft(&buf)
+                .expect("build")
+                .0,
             password: crate::ui::session_manager::SecretField::Clear,
             passphrase: crate::ui::session_manager::SecretField::Clear,
             proxy_password: crate::ui::session_manager::SecretField::Clear,
             private_key: crate::ui::session_manager::SecretField::Keep,
             then_connect: false,
             bookmarks,
+            routes: crate::ui::session_manager::build_draft(&buf)
+                .expect("build")
+                .1,
         };
         let id = apply_save(&mut store, intent(None, None), "2026-08-28T00:00:00Z").expect("新建");
 
@@ -37049,13 +37111,18 @@ mod tests {
             &mut store,
             crate::ui::session_manager::SaveIntent {
                 editing_id: None,
-                draft: crate::ui::session_manager::build_draft(&buf).expect("build"),
+                draft: crate::ui::session_manager::build_draft(&buf)
+                    .expect("build")
+                    .0,
                 password: crate::ui::session_manager::SecretField::Clear,
                 passphrase: crate::ui::session_manager::SecretField::Clear,
                 proxy_password: crate::ui::session_manager::SecretField::Clear,
                 private_key: crate::ui::session_manager::SecretField::Keep,
                 then_connect: false,
                 bookmarks: None,
+                routes: crate::ui::session_manager::build_draft(&buf)
+                    .expect("build")
+                    .1,
             },
             "2026-08-03T00:00:00Z",
         )
@@ -37064,6 +37131,123 @@ mod tests {
             store.list().iter().any(|r| r.id == id),
             "apply_save 返回的 id 必须是 store 真正分配的那个"
         );
+    }
+
+    /// F413-a 测试夹具:一条新建会话的保存意图,线路取表单第 1 条。
+    fn route_save_intent(
+        buf: &crate::ui::session_manager::EditorBuffer,
+        editing_id: Option<mullion_store::SessionId>,
+    ) -> crate::ui::session_manager::SaveIntent {
+        let (draft, routes) = crate::ui::session_manager::build_draft(buf).expect("build");
+        crate::ui::session_manager::SaveIntent {
+            editing_id,
+            draft,
+            password: crate::ui::session_manager::SecretField::Keep,
+            passphrase: crate::ui::session_manager::SecretField::Keep,
+            proxy_password: crate::ui::session_manager::SecretField::Keep,
+            private_key: crate::ui::session_manager::SecretField::Keep,
+            then_connect: false,
+            bookmarks: None,
+            routes,
+        }
+    }
+
+    /// F413-a:表单里的第 2 条线路真的落进库里(`Vault::update` 不碰 `routes`)。
+    /// 自证会变红:删掉 `apply_save` 里的 `set_routes` 调用。
+    #[test]
+    fn apply_save_writes_every_route() {
+        let (_dir, mut store) = tmp_store();
+        let buf = crate::ui::session_manager::EditorBuffer {
+            name: "dev".into(),
+            host: "192.0.2.10".into(),
+            user: "user".into(),
+            ..Default::default()
+        };
+        let mut save = route_save_intent(&buf, None);
+        save.routes.push(mullion_store::route::Route {
+            label: Some("在家".into()),
+            host: "127.0.0.1".into(),
+            port: 47317,
+            network: Default::default(),
+        });
+        let id = apply_save(&mut store, save, "2026-12-21T00:00:00Z").unwrap();
+        let rec = store.vault().get(id).unwrap();
+        assert_eq!(rec.routes.len(), 1);
+        assert_eq!(rec.routes[0].port, 47317);
+    }
+
+    /// F413-a:编辑已有会话时,线路的增、删都落库(`Vault::update` 不碰 `routes`)。
+    /// 自证会变红:删掉 `apply_save` 编辑分支里的 `set_routes` 调用。
+    #[test]
+    fn apply_save_edit_writes_every_route() {
+        let (_dir, mut store) = tmp_store();
+        let buf = crate::ui::session_manager::EditorBuffer {
+            name: "dev".into(),
+            host: "192.0.2.10".into(),
+            user: "user".into(),
+            ..Default::default()
+        };
+        let id = apply_save(&mut store, route_save_intent(&buf, None), "t0").unwrap();
+        assert!(store.vault().get(id).unwrap().routes.is_empty());
+
+        // 编辑:加第 2 条线路。
+        let mut save = route_save_intent(&buf, Some(id));
+        save.routes.push(mullion_store::route::Route {
+            label: Some("在家".into()),
+            host: "127.0.0.1".into(),
+            port: 47317,
+            network: Default::default(),
+        });
+        apply_save(&mut store, save, "t1").unwrap();
+        let rec = store.vault().get(id).unwrap();
+        assert_eq!(rec.routes.len(), 1);
+        assert_eq!(rec.routes[0].port, 47317);
+
+        // 再编辑:删掉第 2 条,只剩 1 条。
+        apply_save(&mut store, route_save_intent(&buf, Some(id)), "t2").unwrap();
+        assert!(
+            store.vault().get(id).unwrap().routes.is_empty(),
+            "删掉的线路必须真的从库里消失"
+        );
+    }
+
+    /// 两条线路各用一个不同的认证代理:拒绝,且**库里什么都没改**。
+    /// 自证会变红:把校验挪到 `update` 之后。
+    #[test]
+    fn apply_save_refuses_two_auth_proxies_without_touching_the_store() {
+        let (_dir, mut store) = tmp_store();
+        let buf = crate::ui::session_manager::EditorBuffer {
+            name: "dev".into(),
+            host: "192.0.2.10".into(),
+            user: "user".into(),
+            ..Default::default()
+        };
+        let id = apply_save(&mut store, route_save_intent(&buf, None), "t0").unwrap();
+        let before = store.vault().get(id).unwrap().clone();
+
+        let auth = |h: &str| mullion_store::NetworkPrefs {
+            proxy: Some(mullion_store::ProxyChoice::Socks5(
+                mullion_store::ProxyEndpoint {
+                    host: h.into(),
+                    port: 1080,
+                    user: Some("u".into()),
+                },
+            )),
+            jump: None,
+        };
+        let mut renamed = buf.clone();
+        renamed.name = "改了名".into();
+        let mut save = route_save_intent(&renamed, Some(id));
+        save.routes[0].network = auth("p1");
+        save.routes.push(mullion_store::route::Route {
+            label: None,
+            host: "h2".into(),
+            port: 22,
+            network: auth("p2"),
+        });
+        let e = apply_save(&mut store, save, "t1").unwrap_err();
+        assert!(e.contains("代理"), "{e}");
+        assert_eq!(store.vault().get(id).unwrap(), &before);
     }
 
     /// F122 的核心判据(D1):标签属性保存只落在标签自己的两个覆盖字段上,
@@ -37181,13 +37365,18 @@ mod tests {
             &mut store,
             crate::ui::session_manager::SaveIntent {
                 editing_id: None,
-                draft: crate::ui::session_manager::build_draft(&first).expect("build"),
+                draft: crate::ui::session_manager::build_draft(&first)
+                    .expect("build")
+                    .0,
                 password: crate::ui::session_manager::SecretField::Set("old-pw".into()),
                 passphrase: crate::ui::session_manager::SecretField::Set("old-ph".into()),
                 proxy_password: crate::ui::session_manager::SecretField::Set("old-proxy".into()),
                 private_key: crate::ui::session_manager::SecretField::Keep,
                 then_connect: false,
                 bookmarks: None,
+                routes: crate::ui::session_manager::build_draft(&first)
+                    .expect("build")
+                    .1,
             },
             "2026-08-03T00:00:00Z",
         )
@@ -37210,13 +37399,18 @@ mod tests {
             &mut store,
             crate::ui::session_manager::SaveIntent {
                 editing_id: Some(id),
-                draft: crate::ui::session_manager::build_draft(&second).expect("build"),
+                draft: crate::ui::session_manager::build_draft(&second)
+                    .expect("build")
+                    .0,
                 password: crate::ui::session_manager::SecretField::Set("new-pw".into()),
                 passphrase: crate::ui::session_manager::SecretField::Keep,
                 proxy_password: crate::ui::session_manager::SecretField::Clear,
                 private_key: crate::ui::session_manager::SecretField::Keep,
                 then_connect: false,
                 bookmarks: None,
+                routes: crate::ui::session_manager::build_draft(&second)
+                    .expect("build")
+                    .1,
             },
             "2026-08-03T00:01:00Z",
         )

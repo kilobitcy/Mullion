@@ -28,6 +28,13 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct Ledger(Arc<Mutex<Inner>>);
 
+impl std::fmt::Debug for Ledger {
+    /// 账本里是主机地址和失败原因,不打印 —— 只是让持有它的结构能派生 Debug。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ledger(..)")
+    }
+}
+
 impl Ledger {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         // 中毒只可能来自持锁 panic;账本是优化不是事实,清掉重来即可。
