@@ -2774,11 +2774,11 @@ dependencies = [
 
 [[package]]
 name = "mullion-adb"
-version = "0.1.166"
+version = "0.1.167"
 
 [[package]]
 name = "mullion-app"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "mullion-cloud"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "hmac",
  "log",
@@ -2828,11 +2828,11 @@ dependencies = [
 
 [[package]]
 name = "mullion-core"
-version = "0.1.166"
+version = "0.1.167"
 
 [[package]]
 name = "mullion-ffi"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "base64 0.22.1",
  "mullion-cloud",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "mullion-ssh"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "log",
  "russh",
@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "mullion-store"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "mullion-term"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "alacritty_terminal",
  "vte",

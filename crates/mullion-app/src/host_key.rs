@@ -3,6 +3,7 @@
 //! 判断逻辑抽成纯函数 `check`,弹窗与 async 只是它的壳——这样 F3 的红线
 //! (指纹变更必须拦下)能在没有窗口、没有 SSH 的情况下单测。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mullion_ssh::known_hosts::{
@@ -251,6 +252,150 @@ pub fn persist_if_allowed(
     kh.save()
 }
 
+/// F412 E2 的纯判据。`expect` = 原连接指纹(只在改走别的线路时给),
+/// `got` = 这次服务器出示的,`known` = 该端点在 known_hosts 里的记录。
+#[derive(Debug, PartialEq, Eq)]
+pub enum SameHost {
+    /// 交给内层策略(原线路;或端点记着别的指纹,按「变更」走原流程)。
+    Delegate,
+    /// 同机且端点已记同一指纹。
+    Accept,
+    /// 同机、端点没记过:放行并按同机写入 known_hosts,不弹 TOFU 框。
+    AcceptAndRecord,
+    /// 换线路落到了另一台机器。
+    Reject,
+}
+
+pub fn same_host_verdict(expect: Option<&str>, got: &str, known: Option<&str>) -> SameHost {
+    let Some(e) = expect else {
+        return SameHost::Delegate;
+    };
+    if e != got {
+        return SameHost::Reject;
+    }
+    match known {
+        None => SameHost::AcceptAndRecord,
+        Some(k) if k == got => SameHost::Accept,
+        Some(_) => SameHost::Delegate,
+    }
+}
+
+/// F412:包在拨号策略外的同机校验层。**只管目标主机**(`host_id == target`),
+/// 跳板原样委派。顺带把目标主机上被放行的指纹记进 `seen` —— 首次连接靠它
+/// 拿到之后换线路重连的同机判据。
+pub struct SameHostPolicy {
+    inner: Arc<dyn HostKeyPolicy>,
+    known: Arc<Mutex<KnownHostsFile>>,
+    target: String,
+    expect: Option<String>,
+    seen: Arc<Mutex<Option<String>>>,
+    /// 本层以「与原连接不是同一台机器」拒绝过目标主机。只认本层的拒绝 ——
+    /// 跳板或内层策略报的 `HostKeyChanged` 不算(那是别的告警,不该被改写成「换了机器」)。
+    other_machine: Arc<AtomicBool>,
+}
+
+impl SameHostPolicy {
+    pub fn new(
+        inner: Arc<dyn HostKeyPolicy>,
+        known: Arc<Mutex<KnownHostsFile>>,
+        host: &str,
+        port: u16,
+        expect: Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            known,
+            target: mullion_ssh::known_hosts::host_key_id(host, port),
+            expect,
+            seen: Arc::new(Mutex::new(None)),
+            other_machine: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 目标主机上被放行的指纹(握手结束后读)。
+    pub fn seen(&self) -> Arc<Mutex<Option<String>>> {
+        self.seen.clone()
+    }
+
+    /// 握手失败后读:是否因「不是同一台机器」被本层拒绝(F412 E2 的停止判据)。
+    pub fn other_machine(&self) -> Arc<AtomicBool> {
+        self.other_machine.clone()
+    }
+}
+
+impl HostKeyPolicy for SameHostPolicy {
+    fn decide<'a>(
+        &'a self,
+        host_id: &'a str,
+        algo: &'a str,
+        fp: &'a Fingerprint,
+    ) -> HostKeyFuture<'a> {
+        if host_id != self.target {
+            return self.inner.decide(host_id, algo, fp);
+        }
+        let got = fp.to_ssh_string();
+        // 查表、判定、(同机首见时)写表在**同一把锁**内完成,不给别的任务在中间
+        // 写入另一指纹再被我们覆盖的窗口。锁在调内层策略之前释放(`PromptingPolicy`
+        // 自己也要拿这把锁),不跨 await。
+        let verdict = {
+            let mut k = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let known_fp = k.get(host_id).map(|e| e.fingerprint.clone());
+            let v = same_host_verdict(self.expect.as_deref(), &got, known_fp.as_deref());
+            if v == SameHost::AcceptAndRecord {
+                k.record(
+                    host_id,
+                    HostKeyEntry {
+                        algo: algo.to_owned(),
+                        fingerprint: got.clone(),
+                    },
+                );
+                if let Err(e) = k.save() {
+                    log::warn!(target: "mullion", "同机线路写 known_hosts 失败: {e}");
+                }
+            }
+            v
+        };
+        let note = |s: &Arc<Mutex<Option<String>>>, v: String| {
+            *s.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+        };
+        match verdict {
+            SameHost::Reject => {
+                self.other_machine.store(true, Ordering::SeqCst);
+                Box::pin(std::future::ready(HostKeyDecision::Reject(
+                    HostKeyOutcome::Changed {
+                        host: host_id.to_owned(),
+                        expected: self
+                            .expect
+                            .as_deref()
+                            .and_then(Fingerprint::parse_ssh)
+                            .unwrap_or_else(|| Fingerprint(Vec::new())),
+                        got: fp.clone(),
+                    },
+                )))
+            }
+            SameHost::AcceptAndRecord => {
+                note(&self.seen, got);
+                Box::pin(std::future::ready(HostKeyDecision::Accept))
+            }
+            SameHost::Accept => {
+                note(&self.seen, got);
+                Box::pin(std::future::ready(HostKeyDecision::Accept))
+            }
+            SameHost::Delegate => {
+                let seen = self.seen.clone();
+                let fut = self.inner.decide(host_id, algo, fp);
+                Box::pin(async move {
+                    let d = fut.await;
+                    if matches!(d, HostKeyDecision::Accept) {
+                        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+                    }
+                    d
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +605,204 @@ mod tests {
 
         assert!(known.lock().unwrap().get("h").is_none());
         assert!(!dir.path().join("known_hosts.toml").exists());
+    }
+
+    use mullion_ssh::known_hosts::{Fingerprint, HostKeyDecision, HostKeyFuture, HostKeyPolicy};
+    use std::sync::Arc;
+
+    /// 记录被问过哪些 host、一律放行的假内层策略。
+    struct Spy(std::sync::Mutex<Vec<String>>);
+    impl HostKeyPolicy for Spy {
+        fn decide<'a>(
+            &'a self,
+            host_id: &'a str,
+            _a: &'a str,
+            _f: &'a Fingerprint,
+        ) -> HostKeyFuture<'a> {
+            self.0.lock().unwrap().push(host_id.to_owned());
+            Box::pin(std::future::ready(HostKeyDecision::Accept))
+        }
+    }
+
+    fn block<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn same_host_verdict_table() {
+        use SameHost::*;
+        assert_eq!(
+            same_host_verdict(None, "X", None),
+            Delegate,
+            "原线路走原策略"
+        );
+        assert_eq!(
+            same_host_verdict(Some("X"), "Y", None),
+            Reject,
+            "换线路换了机器"
+        );
+        assert_eq!(
+            same_host_verdict(Some("X"), "X", None),
+            AcceptAndRecord,
+            "同机、该端点没记过 → 不弹框、记下"
+        );
+        assert_eq!(same_host_verdict(Some("X"), "X", Some("X")), Accept);
+        assert_eq!(
+            same_host_verdict(Some("X"), "X", Some("Z")),
+            Delegate,
+            "该端点记着别的指纹 —— 交给原策略按『变更』处理,不替用户覆盖"
+        );
+    }
+
+    /// 跳板不归同机校验管(它不是那台设备),原样委派。
+    ///
+    /// 自证会变红:删掉 `host_id != self.target` 的早退。
+    #[test]
+    fn jump_hosts_are_delegated_untouched() {
+        let spy = Arc::new(Spy(Default::default()));
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let p = SameHostPolicy::new(spy.clone(), known, "target", 22, Some("SHA256:AAAA".into()));
+        let other = Fingerprint(vec![9; 32]);
+        let d = block(p.decide("jump", "ssh-ed25519", &other));
+        assert!(matches!(d, HostKeyDecision::Accept));
+        assert_eq!(*spy.0.lock().unwrap(), vec!["jump".to_string()]);
+    }
+
+    /// E2:换线路后目标主机指纹不同 → 拒绝,且不打扰内层(不弹框)。
+    #[test]
+    fn switching_routes_onto_another_machine_is_rejected_without_prompting() {
+        let spy = Arc::new(Spy(Default::default()));
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let orig = Fingerprint(vec![1; 32]);
+        let p = SameHostPolicy::new(spy.clone(), known, "target", 22, Some(orig.to_ssh_string()));
+        let refused = p.other_machine();
+        let d = block(p.decide("target", "ssh-ed25519", &Fingerprint(vec![2; 32])));
+        assert!(matches!(d, HostKeyDecision::Reject(_)));
+        assert!(spy.0.lock().unwrap().is_empty());
+        assert!(
+            refused.load(Ordering::SeqCst),
+            "本层拒绝须留下「换了机器」标记"
+        );
+    }
+
+    /// 拒绝来自跳板(内层策略)时不打「换了机器」标记 —— 否则跳板被换的告警
+    /// 会被改写成「主机与原连接不是同一台机器」并停掉重连。
+    ///
+    /// 自证会变红:在委派跳板的早退分支里也 `other_machine.store(true, ..)`。
+    #[test]
+    fn a_jump_host_rejection_is_not_reported_as_another_machine() {
+        struct No;
+        impl HostKeyPolicy for No {
+            fn decide<'a>(
+                &'a self,
+                host_id: &'a str,
+                _a: &'a str,
+                f: &'a Fingerprint,
+            ) -> HostKeyFuture<'a> {
+                Box::pin(std::future::ready(HostKeyDecision::Reject(
+                    HostKeyOutcome::Changed {
+                        host: host_id.to_owned(),
+                        expected: Fingerprint(vec![0; 32]),
+                        got: f.clone(),
+                    },
+                )))
+            }
+        }
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let p = SameHostPolicy::new(
+            Arc::new(No),
+            known,
+            "target",
+            22,
+            Some(Fingerprint(vec![1; 32]).to_ssh_string()),
+        );
+        let refused = p.other_machine();
+        let d = block(p.decide("jump", "ssh-ed25519", &Fingerprint(vec![2; 32])));
+        assert!(matches!(d, HostKeyDecision::Reject(_)));
+        assert!(!refused.load(Ordering::SeqCst));
+    }
+
+    /// 端点已记着另一个指纹时,同机层不覆盖它(交内层按「变更」处理)。
+    /// 判定与写表在同一把锁内,所以这条在并发下也成立。
+    #[test]
+    fn a_route_that_already_records_another_key_is_not_overwritten() {
+        let spy = Arc::new(Spy(Default::default()));
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let fp = Fingerprint(vec![1; 32]);
+        let other = Fingerprint(vec![7; 32]).to_ssh_string();
+        known.lock().unwrap().record(
+            "target",
+            HostKeyEntry {
+                algo: "ssh-ed25519".into(),
+                fingerprint: other.clone(),
+            },
+        );
+        let p = SameHostPolicy::new(
+            spy.clone(),
+            known.clone(),
+            "target",
+            22,
+            Some(fp.to_ssh_string()),
+        );
+        let _ = block(p.decide("target", "ssh-ed25519", &fp));
+        assert_eq!(
+            known.lock().unwrap().get("target").unwrap().fingerprint,
+            other
+        );
+        assert_eq!(
+            *spy.0.lock().unwrap(),
+            vec!["target".to_string()],
+            "交给内层"
+        );
+    }
+
+    /// E2:同机且该端点没记过 → 放行、写进 known_hosts、不弹框;并记下所见指纹。
+    #[test]
+    fn same_machine_on_an_unrecorded_route_is_accepted_and_recorded() {
+        let spy = Arc::new(Spy(Default::default()));
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let fp = Fingerprint(vec![1; 32]);
+        let p = SameHostPolicy::new(
+            spy.clone(),
+            known.clone(),
+            "target",
+            22,
+            Some(fp.to_ssh_string()),
+        );
+        let seen = p.seen();
+        let d = block(p.decide("target", "ssh-ed25519", &fp));
+        assert!(matches!(d, HostKeyDecision::Accept));
+        assert!(spy.0.lock().unwrap().is_empty(), "不弹框");
+        assert_eq!(
+            known.lock().unwrap().get("target").unwrap().fingerprint,
+            fp.to_ssh_string()
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some(fp.to_ssh_string().as_str())
+        );
+    }
+
+    /// 首次连接(`expect = None`):委派给原策略,放行后记下服务器出示的指纹 ——
+    /// 这就是之后换线路重连的同机判据来源。
+    ///
+    /// 自证会变红:在 `Delegate` 分支里不写 `seen`。
+    #[test]
+    fn the_first_connection_records_the_fingerprint_it_accepted() {
+        let spy = Arc::new(Spy(Default::default()));
+        let known = Arc::new(Mutex::new(KnownHostsFile::default()));
+        let fp = Fingerprint(vec![3; 32]);
+        let p = SameHostPolicy::new(spy.clone(), known, "target", 22, None);
+        let seen = p.seen();
+        let d = block(p.decide("target", "ssh-ed25519", &fp));
+        assert!(matches!(d, HostKeyDecision::Accept));
+        assert_eq!(*spy.0.lock().unwrap(), vec!["target".to_string()]);
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some(fp.to_ssh_string().as_str())
+        );
     }
 }

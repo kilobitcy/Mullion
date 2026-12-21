@@ -71,6 +71,15 @@ impl Ledger {
         None
     }
 
+    /// F412 E3:连接在 TCP 之后失败时作废这条首跳的「探通」备忘,下一次选路重探。
+    /// 只删 `oks`:**不降队尾**(降队尾只认探测失败,D6),也不解除已有的降级。
+    pub fn forget(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.inner().oks.remove(key);
+    }
+
     /// D6:这个首跳是否仍在降级期。
     pub fn demoted_at(&self, key: &str, now: Instant) -> bool {
         if key.is_empty() {
@@ -108,6 +117,8 @@ pub struct RouteCand<P> {
 pub struct Picked<P> {
     pub plan: P,
     pub label: String,
+    /// 选中的是调用方传入列表的第几条(0 起,**排序前**的位置)。
+    pub index: usize,
     /// 被跳过的线路,每条「线路名(原因)」。单线路设备恒空。
     pub skipped: Vec<String>,
 }
@@ -120,6 +131,8 @@ pub enum RouteError<E> {
     /// 选中了 `label`,连接本身失败。**不换线路**(设计 §5)。
     Connect {
         label: String,
+        /// 同 [`Picked::index`]。
+        index: usize,
         skipped: Vec<String>,
         err: E,
     },
@@ -135,6 +148,7 @@ impl<E: std::fmt::Display> std::fmt::Display for RouteError<E> {
                 label,
                 skipped,
                 err,
+                ..
             } => {
                 write!(f, "{err}({label};{} 连不上已跳过)", skipped.join(";"))
             }
@@ -165,10 +179,11 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let multi = cands.len() > 1;
-    let cands = ledger.order_at(cands, |c| c.key.as_str(), Instant::now());
-    let last_ok = cands.iter().rposition(|c| c.plan.is_ok());
+    let cands: Vec<(usize, RouteCand<P>)> = cands.into_iter().enumerate().collect();
+    let cands = ledger.order_at(cands, |(_, c)| c.key.as_str(), Instant::now());
+    let last_ok = cands.iter().rposition(|(_, c)| c.plan.is_ok());
     let mut skipped = Vec::new();
-    for (i, c) in cands.into_iter().enumerate() {
+    for (i, (orig, c)) in cands.into_iter().enumerate() {
         let plan = match c.plan {
             Ok(p) => p,
             Err(why) => {
@@ -193,6 +208,7 @@ where
         return Ok(Picked {
             plan,
             label: c.label,
+            index: orig,
             skipped,
         });
     }
@@ -255,6 +271,7 @@ where
         Ok(t) => Ok((picked, t)),
         Err(err) => Err(RouteError::Connect {
             label: picked.label,
+            index: picked.index,
             skipped: picked.skipped,
             err,
         }),
@@ -562,16 +579,79 @@ mod tests {
         }
     }
 
+    /// F412:`index` 是**原列表**下标。降队尾之后选中的仍报原下标 ——
+    /// 重连靠它写回「当前线路」,报成排序后的位置就会把 F230/F402 指到别的线路。
+    ///
+    /// 自证会变红:把 `pick` 里的 `index: orig` 改成排序后的枚举序号 `i`。
+    #[test]
+    fn picked_index_is_the_position_in_the_callers_list_even_after_demotion() {
+        let seen = RefCell::new(vec![]);
+        let l = Ledger::default();
+        // a 已在降级期 → 排序后是 [b, a];b 探通被选中。
+        l.note_at("a", &Err("超时".into()), Instant::now());
+        let p = run(pick(
+            vec![cand("直连", "a"), cand("经「J」", "b"), cand("经代理", "c")],
+            &l,
+            prober(&[], &seen),
+        ))
+        .unwrap();
+        assert_eq!(p.plan, "b");
+        assert_eq!(p.index, 1, "原列表里 b 是第 1 条(0 起)");
+    }
+
+    #[test]
+    fn a_failed_connect_reports_which_route_it_was() {
+        let r = run(connect_via(
+            vec![cand("直连", "a"), cand("经「J」", "b")],
+            &Ledger::default(),
+            |_p: String| async { Ok(()) },
+            |_p: String| async { Err::<(), String>("认证失败".into()) },
+        ));
+        match r {
+            Err(RouteError::Connect { index, label, .. }) => {
+                assert_eq!(index, 0);
+                assert_eq!(label, "直连");
+            }
+            _ => panic!("应为 Connect 错误"),
+        }
+    }
+
+    /// F412 E3:连接失败只作废「探通」备忘,下一轮重探;**不**降队尾
+    /// (TCP 之后的失败不代表首跳不通)。
+    ///
+    /// 自证会变红:让 `forget` 同时写 `fails`(降队尾)。
+    #[test]
+    fn forgetting_drops_the_ok_memo_but_does_not_demote() {
+        let l = Ledger::default();
+        let t0 = Instant::now();
+        l.note_at("a", &Ok(()), t0);
+        assert_eq!(l.memo_at("a", t0), Some(Ok(())));
+        l.forget("a");
+        assert_eq!(l.memo_at("a", t0), None, "备忘作废,下一轮重探");
+        assert!(!l.demoted_at("a", t0), "不降队尾");
+    }
+
+    #[test]
+    fn forgetting_keeps_an_existing_demotion() {
+        let l = Ledger::default();
+        let t0 = Instant::now();
+        l.note_at("a", &Err("超时".into()), t0);
+        l.forget("a");
+        assert!(l.demoted_at("a", t0), "已有的降级不因 forget 解除");
+    }
+
     #[test]
     fn route_error_text_for_a_single_route_is_the_bare_error() {
         let e: RouteError<String> = RouteError::Connect {
             label: "直连".into(),
+            index: 0,
             skipped: vec![],
             err: "认证失败".into(),
         };
         assert_eq!(e.to_string(), "认证失败");
         let e: RouteError<String> = RouteError::Connect {
             label: "经「J」".into(),
+            index: 0,
             skipped: vec!["直连(超时)".into()],
             err: "认证失败".into(),
         };

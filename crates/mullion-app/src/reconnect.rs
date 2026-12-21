@@ -6,6 +6,8 @@
 use std::time::Duration;
 
 use mullion_core::layout::PaneId;
+use mullion_ssh::config::SshConfig;
+use mullion_ssh::route_pick::RouteCand;
 
 use crate::shell::workspace::PaneStatus;
 
@@ -69,16 +71,6 @@ pub fn delay_for(attempt: u32) -> Option<Duration> {
     mullion_ssh::tunnel::backoff_delay(attempt)
 }
 
-/// 第 `attempt` 次重拨失败之后,pane 该是什么状态。
-/// 退避到顶就落回 `Disconnected`,由用户自己决定重连还是关掉 —— 一直重试
-/// 到天荒地老的话,一台已经拆掉的服务器会让客户端永远挂着一个后台任务。
-pub fn status_after_failure(attempt: u32) -> PaneStatus {
-    match delay_for(attempt) {
-        Some(_) => PaneStatus::Reconnecting,
-        None => PaneStatus::Disconnected,
-    }
-}
-
 /// 喂进 emulator 的那一行屏内提示(§7.3)。
 ///
 /// **不做倒计时**:那要在帧循环里再引一个 deadline,正是 spec §1 修订一要
@@ -102,6 +94,93 @@ pub fn give_up_notice_bytes() -> Vec<u8> {
     "\r\n[Mullion] 重连失败次数过多,已停止重试。\r\n"
         .to_owned()
         .into_bytes()
+}
+
+/// F412:一条连接连上那一刻冻结的拨号材料。重连**只**读它,绝不回头查库
+/// (断线期间会话可能被改或删,见 `App::spawn_reconnect` 的文档)。
+///
+/// 单独成型是为了可测:`HostConn` 里有 `Arc<SshConnection>`,测试造不出来。
+/// 不派生 `Debug`:`SshConfig` 里有凭据。
+#[derive(Clone)]
+pub struct FrozenRoutes {
+    /// 拨号那一刻的整份候选(用户顺序;快速连接 / CLI 直连为单条)。
+    routes: Vec<RouteCand<SshConfig>>,
+    /// 实际连上的是第几条。重连换线路后更新。
+    current: usize,
+    /// 原连接上服务器出示的主机指纹(`SHA256:…`);换线路重连的同机判据(E2)。
+    host_fp: Option<String>,
+}
+
+impl FrozenRoutes {
+    pub fn new(routes: Vec<RouteCand<SshConfig>>, current: usize, host_fp: Option<String>) -> Self {
+        Self {
+            routes,
+            current,
+            host_fp,
+        }
+    }
+
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    pub fn host_fp(&self) -> Option<&str> {
+        self.host_fp.as_deref()
+    }
+
+    /// 当前实际连着的那条线路的拨号参数。**所有「这条连接连的是哪」的读点都走这里**,
+    /// 不得读 `routes[0]` 冒充(多线路下第 1 条未必是连上的那条)。
+    pub fn current_cfg(&self) -> Option<&SshConfig> {
+        self.routes.get(self.current)?.plan.as_ref().ok()
+    }
+
+    /// 当前线路的 `host:port` —— `HostConn::addr` 的来源(格式同首次连接时的构造)。
+    /// 重连换了线路后标题地址据此跟着变。
+    pub fn current_addr(&self) -> Option<String> {
+        self.current_cfg().map(|c| format!("{}:{}", c.host, c.port))
+    }
+
+    /// 重连候选,`plan` 带上冻结列表下标。知道原指纹 → 整份(上位 D3);
+    /// 不知道 → 只有 `current`(无法校验同机就不换线路,E2)。
+    pub fn redial_cands(&self) -> Vec<RouteCand<(usize, SshConfig)>> {
+        self.routes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.host_fp.is_some() || *i == self.current)
+            .map(|(i, c)| RouteCand {
+                label: c.label.clone(),
+                key: c.key.clone(),
+                plan: c.plan.clone().map(|p| (i, p)),
+            })
+            .collect()
+    }
+
+    /// 拨第 `i` 条时要求的同机指纹:原线路 `None`(照旧走原策略),别的线路 = 原指纹。
+    pub fn expect_for(&self, i: usize) -> Option<String> {
+        if i == self.current {
+            None
+        } else {
+            self.host_fp.clone()
+        }
+    }
+
+    /// 重连成功落在第 `i` 条。新指纹缺失时保留旧的。
+    pub fn landed(&mut self, i: usize, host_fp: Option<String>) {
+        self.current = i;
+        if host_fp.is_some() {
+            self.host_fp = host_fp;
+        }
+    }
+}
+
+/// 第 `attempt` 次重拨失败后的下一次序号;`None` = 本轮放弃(落 `Disconnected`)。
+/// `fatal` = 换线路落到了另一台机器(E2),立即停。
+pub fn next_attempt(attempt: u32, fatal: bool) -> Option<u32> {
+    if fatal {
+        return None;
+    }
+    let next = attempt + 1;
+    delay_for(next).map(|_| next)
 }
 
 #[cfg(test)]
@@ -205,22 +284,6 @@ mod tests {
         }
     }
 
-    /// F128:退避到顶(`backoff_delay` 返回 `None`)= 放弃,pane 落到
-    /// `Disconnected`,由用户自己决定重连还是关掉。一直重试到天荒地老的话,
-    /// 一台已经拆机的服务器会让客户端永远有一个后台任务在跑。
-    ///
-    /// `backoff_delay` 的 `attempt` 从 1 开始计数(`attempt == 0` 本身就是
-    /// 非法输入,直接返回 `None`,见 `tunnel.rs` 文档),所以这里从 1 开始找
-    /// 「到顶」的那一次,不能从 0 开始 —— 从 0 开始会立刻把 0 当成「到顶」,
-    /// 跟下面「第 1 次该是 Reconnecting」的断言自相矛盾。
-    #[test]
-    fn giving_up_turns_into_a_plain_disconnect() {
-        let last = (1..).find(|a| delay_for(*a).is_none()).expect("总会有上限");
-        assert!(delay_for(last).is_none());
-        assert_eq!(status_after_failure(last), PaneStatus::Disconnected);
-        assert_eq!(status_after_failure(1), PaneStatus::Reconnecting);
-    }
-
     /// F128:屏内提示是**一行**,喂进 emulator 当普通输出。做倒计时的话要在
     /// 帧循环里再引一个 deadline,正是 spec §1 修订一要避免的东西
     /// (同 `automation_status` 不做定时淡出)。
@@ -245,6 +308,128 @@ mod tests {
         assert!(
             s.contains("重连失败"),
             "要让用户知道已经放弃重试,实际:{s:?}"
+        );
+    }
+
+    use mullion_ssh::config::SshConfig;
+    use mullion_ssh::route_pick::RouteCand;
+
+    fn cfg(host: &str) -> SshConfig {
+        SshConfig {
+            host: host.into(),
+            port: 22,
+            user: "u".into(),
+            auth: mullion_ssh::config::AuthMethod::Password("x".into()),
+            cols: 80,
+            rows: 24,
+            term: "xterm-256color".into(),
+            hops: vec![],
+        }
+    }
+    fn rc(label: &str, host: &str) -> RouteCand<SshConfig> {
+        RouteCand {
+            label: label.into(),
+            key: format!("{host}:22"),
+            plan: Ok(cfg(host)),
+        }
+    }
+
+    /// F412 §3:知道原指纹时,重连在整份冻结列表上重选,且每条带着
+    /// 冻结列表里的下标(选中后据此写回 `current`)。
+    #[test]
+    fn with_a_known_fingerprint_every_frozen_route_is_a_redial_candidate() {
+        let f = FrozenRoutes::new(
+            vec![rc("直连", "a"), rc("经「J」", "b")],
+            1,
+            Some("SHA256:X".into()),
+        );
+        let c = f.redial_cands();
+        let idx: Vec<usize> = c.iter().map(|c| c.plan.as_ref().unwrap().0).collect();
+        assert_eq!(idx, vec![0, 1]);
+        assert_eq!(c[0].key, "a:22", "首跳键原样带过去(账本按它记)");
+    }
+
+    /// E2 第三分支:取不到原指纹时只拨 `current` 那条 —— 退化为今天的行为,
+    /// 绝不在无法校验同机的情况下换线路。
+    ///
+    /// 自证会变红:去掉 `host_fp.is_none()` 那个过滤。
+    #[test]
+    fn without_a_fingerprint_only_the_current_route_is_redialed() {
+        let f = FrozenRoutes::new(vec![rc("直连", "a"), rc("经「J」", "b")], 1, None);
+        let c = f.redial_cands();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].plan.as_ref().unwrap().0, 1);
+    }
+
+    /// 只有改走**别的**线路才要求同机;原线路照旧走原策略(合法换钥仍可经弹框确认)。
+    #[test]
+    fn same_host_is_only_demanded_when_switching_routes() {
+        let f = FrozenRoutes::new(
+            vec![rc("直连", "a"), rc("经「J」", "b")],
+            1,
+            Some("SHA256:X".into()),
+        );
+        assert_eq!(f.expect_for(1), None);
+        assert_eq!(f.expect_for(0).as_deref(), Some("SHA256:X"));
+    }
+
+    /// 重连换了线路之后,「当前线路」读点(F230 同机判断、F402 节点键、标题地址)
+    /// 跟着变。
+    #[test]
+    fn landing_on_another_route_moves_the_current_config() {
+        let mut f = FrozenRoutes::new(
+            vec![rc("直连", "a"), rc("经「J」", "b")],
+            0,
+            Some("SHA256:X".into()),
+        );
+        assert_eq!(f.current_cfg().unwrap().host, "a");
+        f.landed(1, Some("SHA256:X".into()));
+        assert_eq!(f.current(), 1);
+        assert_eq!(f.current_cfg().unwrap().host, "b");
+    }
+
+    /// F412:重连换线路后标题地址取自落地那条,不是原线路。
+    ///
+    /// 自证会变红:让 `current_addr` 读 `routes[0]` 而不是 `current_cfg()`。
+    #[test]
+    fn the_address_follows_the_route_the_reconnect_landed_on() {
+        let mut f = FrozenRoutes::new(
+            vec![rc("直连", "a"), rc("经「J」", "b")],
+            0,
+            Some("SHA256:X".into()),
+        );
+        assert_eq!(f.current_addr().as_deref(), Some("a:22"));
+        f.landed(1, None);
+        assert_eq!(f.current_addr().as_deref(), Some("b:22"));
+    }
+
+    /// 成功落地但没拿到指纹(理论上不会)时保留旧指纹,不把同机校验悄悄关掉。
+    #[test]
+    fn landing_without_a_fingerprint_keeps_the_old_one() {
+        let mut f = FrozenRoutes::new(vec![rc("直连", "a")], 0, Some("SHA256:X".into()));
+        f.landed(0, None);
+        assert_eq!(f.host_fp(), Some("SHA256:X"));
+    }
+
+    /// 单线路设备:冻结列表一条,重连候选一条 —— 零探测,与 F411 前一致。
+    #[test]
+    fn a_single_route_redials_exactly_that_route() {
+        let f = FrozenRoutes::new(vec![rc("", "a")], 0, Some("SHA256:X".into()));
+        assert_eq!(f.redial_cands().len(), 1);
+    }
+
+    /// E2:换线路落到另一台机器 = 本轮立即停,不继续退避(理由同 `is_fatal`
+    /// 对 `HostKeyChanged`)。非致命照旧按退避表。
+    ///
+    /// 自证会变红:让 `next_attempt` 忽略 `fatal`。
+    #[test]
+    fn another_machine_stops_the_round_but_ordinary_failures_back_off() {
+        assert_eq!(next_attempt(1, true), None);
+        assert_eq!(next_attempt(1, false), Some(2));
+        assert_eq!(
+            next_attempt(mullion_ssh::tunnel::MAX_ATTEMPTS, false),
+            None,
+            "到顶照旧放弃"
         );
     }
 }

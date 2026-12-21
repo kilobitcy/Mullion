@@ -180,18 +180,11 @@ pub struct HostConn {
     /// (见 `UserEvent::PaneReconnected` 的处理)。这是对的:`tmux set -g` 幂等,
     /// 重发无副作用,而远端 tmux 服务器可能在断线期间重启过。
     pub tmux_last_try: Option<std::time::Instant>,
-    /// F128:拨出这条连接用的参数。**按连接存,不是按标签存**。
-    ///
-    /// 标签级的 `TerminalTab::last_cfg` 只记得**最初**连的那台机器:用户用
-    /// 「换节点」把一块 pane 挪到另一台服务器上之后,`hosts` 里就有了两台机器,
-    /// 而 `last_cfg` 仍是第一台的。那时候第二台断线,拿 `last_cfg` 去重拨就是
-    /// 静默连到**另一台机器**上——地址、凭据、主机指纹全对不上,而用户看到的
-    /// 只是"重连好了"。`host_ix` 本来就是"哪台机器"的身份,拨号参数就该跟它走。
-    ///
-    /// `None` = 这条连接没有可复用的拨号参数(CLI 直连早期路径 / store 不可用),
-    /// 此时不重连(`spawn_reconnect` 直接放弃并记日志)——宁可让用户手动重连,
-    /// 也不猜一份配置拨出去。
-    pub cfg: Option<mullion_ssh::config::SshConfig>,
+    /// F128/F412:拨出这条连接用的材料 —— 连上那一刻冻结的整份线路、实际连上的
+    /// 那条、原连接主机指纹。**按连接存,不是按标签存**(理由同旧 `cfg` 字段:
+    /// 标签级 `last_cfg` 只记得最初那台机器,换节点后重拨会静默连到另一台)。
+    /// 重连只读它,绝不回头查库;「这条连接连的是哪」一律 `dial.current_cfg()`。
+    pub dial: crate::reconnect::FrozenRoutes,
     /// F298:这台机器的节点状态(内存/磁盘/出口国家)。**按连接存**,同连接的
     /// pane 共享一份 —— 同一台机器开三块 pane 不该采三遍。后台 task 写、
     /// 事件循环读,见 `node_stats::StatsCell`。
@@ -1947,7 +1940,7 @@ mod tests {
     /// 「字段被搬回标签级」,挡不住「两边都留一份、重连仍读错那份」——后者由
     /// `app.rs` 里的 `reconnect_dials_the_host_it_lost_not_the_first_one` 兜。
     ///
-    /// 自证会变红:把 `pub cfg: Option<..>` 那行从 `HostConn` 删掉。
+    /// 自证会变红:把 `pub dial: ..` 那行从 `HostConn` 删掉。
     #[test]
     fn dial_config_lives_on_the_host_connection() {
         let src = include_str!("mod.rs");
@@ -1957,7 +1950,7 @@ mod tests {
             .expect("找不到 HostConn 的定义");
         let body = &after[..after.find("\n}\n").expect("找不到 HostConn 的结尾")];
         assert!(
-            body.contains("pub cfg:"),
+            body.contains("pub dial:"),
             "HostConn 上没有拨号参数 —— 换过节点之后重连会拨回最初那台机器"
         );
     }

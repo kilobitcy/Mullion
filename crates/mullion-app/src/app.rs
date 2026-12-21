@@ -58,6 +58,11 @@ pub struct Via {
     pub label: String,
     /// 被跳过的线路,每条「线路名(原因)」。单线路恒空。
     pub skipped: Vec<String>,
+    /// F412:这次拨号的整份候选(冻结进 `HostConn.dial`)与选中的下标。
+    pub routes: Vec<mullion_ssh::route_pick::RouteCand<SshConfig>>,
+    pub index: usize,
+    /// F412:目标主机上被放行的指纹(`SameHostPolicy::seen`)。
+    pub host_fp: Option<String>,
 }
 
 /// app 与「连接建立」异步任务之间的事件(ssh io_task / connect 的 wake、结果经此回送)。
@@ -205,6 +210,9 @@ pub enum UserEvent {
         handle: Arc<SshConnection>,
         /// 每块 pane 一条新 channel,顺序与 `panes` 对齐。
         channels: Vec<(PaneId, SshSession, Receiver<Vec<u8>>)>,
+        /// F412:这次落在冻结列表第几条、目标主机放行的指纹。
+        index: usize,
+        host_fp: Option<String>,
     },
     /// F128:一次重连没拨通。`attempt` 是刚失败的这次的序号,决定下次等多久
     /// (以及要不要放弃),判据在 `crate::reconnect`。
@@ -213,6 +221,8 @@ pub enum UserEvent {
         host_ix: usize,
         attempt: u32,
         msg: String,
+        /// F412 E2:换线路落到了另一台机器 —— 本轮立即停,不再退避。
+        fatal: bool,
     },
     /// F92:一次拨测成功。`u64` 是发起时的世代号,过期的直接丢。
     ProbeOk(u64),
@@ -9073,7 +9083,7 @@ impl App {
                 let ix = t
                     .sftp_host_ix
                     .or_else(|| t.ws.focused().map(|p| p.host_ix))?;
-                let cfg = t.ws.hosts.get(ix)?.cfg.as_ref()?;
+                let cfg = t.ws.hosts.get(ix)?.dial.current_cfg()?;
                 (cfg.host.clone(), cfg.port)
             }
             // `Files` 标签独占自己那条连接(ADR-010),没有 `ws`,也就没有
@@ -12079,6 +12089,9 @@ impl App {
             true,
         ));
         let ledger = self.route_ledger.clone();
+        // F412:整份线路冻结进 `HostConn.dial`,重连在其上重选。
+        let frozen = routes.clone();
+        let known = self.known_hosts.clone();
         self._runtime.spawn(async move {
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Wake);
@@ -12089,23 +12102,29 @@ impl App {
                 &ledger,
                 |c| mullion_ssh::route_pick::probe_cfg(c, mullion_ssh::route_pick::PROBE_BUDGET),
                 |cfg| async move {
+                    // F412:包一层同机校验,顺带记下目标主机被放行的指纹。
+                    let same = Arc::new(crate::host_key::SameHostPolicy::new(
+                        policy, known, &cfg.host, cfg.port, None,
+                    ));
+                    let seen = same.seen();
                     let handle = Arc::new(
-                        mullion_ssh::session::establish(&cfg, policy)
+                        mullion_ssh::session::establish(&cfg, same)
                             .await
                             .map_err(|e| e.to_string())?,
                     );
+                    let host_fp = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if wants_sftp {
-                        return Ok((handle, None));
+                        return Ok((handle, None, host_fp));
                     }
                     let pty = mullion_ssh::session::open_pty(handle.clone(), &cfg, wake)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok::<_, String>((handle, Some(pty)))
+                    Ok::<_, String>((handle, Some(pty), host_fp))
                 },
             )
             .await;
             let ev = match r {
-                Ok((picked, (handle, pty))) => UserEvent::ConnectOk {
+                Ok((picked, (handle, pty, host_fp))) => UserEvent::ConnectOk {
                     dial,
                     handle,
                     wants_sftp,
@@ -12114,6 +12133,9 @@ impl App {
                         cfg: picked.plan,
                         label: picked.label,
                         skipped: picked.skipped,
+                        routes: frozen,
+                        index: picked.index,
+                        host_fp,
                     }),
                 },
                 Err(e) => UserEvent::ConnectErr(dial, e.to_string()),
@@ -12318,10 +12340,11 @@ impl App {
             handle,
             tmux_bootstrap: Default::default(),
             tmux_last_try: None,
-            // F128:重连要用它。跟下面 `last_cfg` 同一份,但那份是
-            // **标签级**的(标题条读 user/host/port),换过节点之后
-            // 就不再代表"每一条连接"——见 `HostConn::cfg` 的文档。
-            cfg: cfg.clone(),
+            // F128:重连要用它。`last_cfg` 是**标签级**的(标题条读
+            // user/host/port),换过节点之后就不再代表"每一条连接"——
+            // 见 `HostConn::dial` 的文档。
+            // F412:冻结整份线路 + 实际连上的那条 + 原指纹,重连在其上重选。
+            dial: crate::reconnect::FrozenRoutes::new(via.routes, via.index, via.host_fp),
             // F298:新连接,从没采过 —— 下一次 tick 立刻采样+取国家。
             stats: Default::default(),
             node_anchor,
@@ -13209,6 +13232,9 @@ impl App {
             true,
         ));
         let ledger = self.route_ledger.clone();
+        // F412:整份线路冻结进 `HostConn.dial`,重连在其上重选。
+        let frozen = routes.clone();
+        let known = self.known_hosts.clone();
         self._runtime.spawn(async move {
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Wake);
@@ -13219,20 +13245,26 @@ impl App {
                 &ledger,
                 |c| mullion_ssh::route_pick::probe_cfg(c, mullion_ssh::route_pick::PROBE_BUDGET),
                 |cfg| async move {
+                    // F412:包一层同机校验,顺带记下目标主机被放行的指纹。
+                    let same = Arc::new(crate::host_key::SameHostPolicy::new(
+                        policy, known, &cfg.host, cfg.port, None,
+                    ));
+                    let seen = same.seen();
                     let handle = Arc::new(
-                        mullion_ssh::session::establish(&cfg, policy)
+                        mullion_ssh::session::establish(&cfg, same)
                             .await
                             .map_err(|e| e.to_string())?,
                     );
+                    let host_fp = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let (ssh, rx) = mullion_ssh::session::open_pty(handle.clone(), &cfg, wake)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok::<_, String>((handle, ssh, rx))
+                    Ok::<_, String>((handle, ssh, rx, host_fp))
                 },
             )
             .await;
             let ev = match r {
-                Ok((picked, (handle, ssh, rx))) => UserEvent::PaneRehosted {
+                Ok((picked, (handle, ssh, rx, host_fp))) => UserEvent::PaneRehosted {
                     generation,
                     pane,
                     handle,
@@ -13242,6 +13274,9 @@ impl App {
                         cfg: picked.plan,
                         label: picked.label,
                         skipped: picked.skipped,
+                        routes: frozen,
+                        index: picked.index,
+                        host_fp,
                     }),
                 },
                 Err(e) => UserEvent::PaneRehostErr {
@@ -13309,7 +13344,8 @@ impl App {
                 tmux_last_try: None,
                 // F128:拨这台新机器的参数跟着它自己走。落回
                 // `last_cfg` 的话,这条连接断线时会拨回最初那台机器。
-                cfg: Some(via.cfg.clone()),
+                // F412:冻结整份线路 + 实际连上的那条 + 原指纹,重连在其上重选。
+                dial: crate::reconnect::FrozenRoutes::new(via.routes, via.index, via.host_fp),
                 // F298:换节点等于新连接,从没采过 —— 下一次 tick 立刻采样+取国家。
                 stats: Default::default(),
                 node_anchor,
@@ -13441,6 +13477,8 @@ impl App {
         host_ix: usize,
         handle: Arc<SshConnection>,
         channels: Vec<(PaneId, SshSession, Receiver<Vec<u8>>)>,
+        index: usize,
+        host_fp: Option<String>,
     ) {
         diag::count_reconnect();
         self.reconnecting
@@ -13501,9 +13539,14 @@ impl App {
                 // 它们的 `pty`/`rx` 还是旧的死 channel,写入静默失败,
                 // 与替换前完全一致。
                 //
-                // `label`/`addr`/`session_id`/`cfg` 原样留着:同一台机器,
-                // 这四样本来就该一样(旧实现也是从旧的那条复制过来的)。
+                // `label`/`session_id` 原样留着;`dial` 记下落在哪条线路,`addr` 随之更新。
                 h.handle = handle;
+                // F412:重连可能换了线路 —— 「当前线路」跟着走(F230 同机判断、
+                // F402 节点键、标题地址都读它)。
+                h.dial.landed(index, host_fp);
+                if let Some(addr) = h.dial.current_addr() {
+                    h.addr = addr;
+                }
                 // F124:新连接 = 新的 tmux 服务器状态,自举重来一遍
                 // (`tmux set -g` 幂等,重发无副作用)。
                 h.tmux_bootstrap = Default::default();
@@ -13734,13 +13777,13 @@ impl App {
 
     /// F128:为一条已经死掉的连接发起第 `attempt` 次重拨。
     ///
-    /// 凭据取 **`ws.hosts[host_ix].cfg`**(建这条连接那一刻定死的),两条纪律:
+    /// 凭据取 **`ws.hosts[host_ix].dial`**(连上那一刻冻结的整份线路),两条纪律:
     ///
     /// - **绝不回头查库** —— 用户在断线期间完全可能改了会话甚至删了它,那时候
     ///   拨出去的目标就跟他当初点「连接」时看到的不是一回事(理由同 `PendingRehost`)。
     /// - **绝不取标签级的 `last_cfg`** —— 那只记得**最初**连的那台机器。用户
     ///   用「换节点」把 pane 挪到第二台服务器之后,第二台断线时拿 `last_cfg`
-    ///   重拨就是静默连到另一台机器上(见 `HostConn::cfg` 的文档)。
+    ///   重拨就是静默连到另一台机器上(见 `HostConn::dial` 的文档)。
     fn spawn_reconnect(&mut self, generation: u64, host_ix: usize, attempt: u32) {
         let Some(t) = self
             .tabs
@@ -13749,7 +13792,8 @@ impl App {
         else {
             return;
         };
-        let Some(cfg) = t.ws.hosts.get(host_ix).and_then(|h| h.cfg.clone()) else {
+        let frozen = t.ws.hosts.get(host_ix).map(|h| h.dial.clone());
+        let Some(frozen) = frozen.filter(|f| f.current_cfg().is_some()) else {
             log::warn!(
                 target: "mullion",
                 "重连:世代 {generation} host {host_ix} 没有拨号参数,放弃"
@@ -13794,44 +13838,106 @@ impl App {
             self.proxy.clone(),
             true,
         ));
+        let known = self.known_hosts.clone();
+        let ledger = self.route_ledger.clone();
         let task = self._runtime.spawn(async move {
             tokio::time::sleep(delay).await;
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Wake);
             });
-            let handle = match mullion_ssh::session::establish(&cfg, policy).await {
-                Ok(h) => Arc::new(h),
-                Err(e) => {
-                    let _ = proxy.send_event(UserEvent::PaneReconnectErr {
+            // F412:在冻结列表上重选(上位 D3);不知道原指纹时只有原线路。
+            let cands = frozen.redial_cands();
+            let keys: Vec<String> = cands.iter().map(|c| c.key.clone()).collect();
+            let r = mullion_ssh::route_pick::connect_via(
+                cands,
+                &ledger,
+                |(_, c)| {
+                    mullion_ssh::route_pick::probe_cfg(c, mullion_ssh::route_pick::PROBE_BUDGET)
+                },
+                |(i, cfg)| async move {
+                    let same = Arc::new(crate::host_key::SameHostPolicy::new(
+                        policy,
+                        known,
+                        &cfg.host,
+                        cfg.port,
+                        frozen.expect_for(i),
+                    ));
+                    let seen = same.seen();
+                    let refused = same.other_machine();
+                    let handle = match mullion_ssh::session::establish(&cfg, same).await {
+                        Ok(h) => Arc::new(h),
+                        Err(e) => {
+                            // E2:只认同机校验层**自己**的拒绝(只在换线路时才有 expect)。
+                            // 跳板或内层策略报的 HostKeyChanged 照原文案、照原退避,
+                            // 不改写成「换了机器」。
+                            let other = refused.load(std::sync::atomic::Ordering::SeqCst)
+                                && matches!(
+                                    e,
+                                    mullion_ssh::error::ConnectError::HostKeyChanged { .. }
+                                );
+                            return Err((e.to_string(), other));
+                        }
+                    };
+                    let mut channels = Vec::new();
+                    for id in panes {
+                        match mullion_ssh::session::open_pty(handle.clone(), &cfg, wake.clone())
+                            .await
+                        {
+                            Ok((ssh, rx)) => channels.push((id, ssh, rx)),
+                            Err(e) => return Err((e.to_string(), false)),
+                        }
+                    }
+                    let host_fp = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    Ok((i, handle, channels, host_fp))
+                },
+            )
+            .await;
+            let ev = match r {
+                Ok((_, (index, handle, channels, host_fp))) => UserEvent::PaneReconnected {
+                    generation,
+                    host_ix,
+                    handle,
+                    channels,
+                    index,
+                    host_fp,
+                },
+                Err(mullion_ssh::route_pick::RouteError::Connect {
+                    label,
+                    index,
+                    err: (msg, other),
+                    ..
+                }) => {
+                    // E3:TCP 之后失败,作废这条首跳的探通备忘,下一轮重探(不降队尾)。
+                    if let Some(k) = keys.get(index) {
+                        ledger.forget(k);
+                    }
+                    // 单线路时 `other` 恒 false(`expect_for(current)` 为 `None`),
+                    // 报错文本与 F412 之前一字不差。
+                    let msg = if other {
+                        format!("{label}上的主机与原连接不是同一台机器,已停止重连")
+                    } else {
+                        msg
+                    };
+                    UserEvent::PaneReconnectErr {
                         generation,
                         host_ix,
                         attempt,
-                        msg: e.to_string(),
-                    });
-                    return;
-                }
-            };
-            let mut channels = Vec::new();
-            for id in panes {
-                match mullion_ssh::session::open_pty(handle.clone(), &cfg, wake.clone()).await {
-                    Ok((ssh, rx)) => channels.push((id, ssh, rx)),
-                    Err(e) => {
-                        let _ = proxy.send_event(UserEvent::PaneReconnectErr {
-                            generation,
-                            host_ix,
-                            attempt,
-                            msg: e.to_string(),
-                        });
-                        return;
+                        msg,
+                        fatal: other,
                     }
                 }
-            }
-            let _ = proxy.send_event(UserEvent::PaneReconnected {
-                generation,
-                host_ix,
-                handle,
-                channels,
-            });
+                Err(mullion_ssh::route_pick::RouteError::NoneUsable(v)) => {
+                    UserEvent::PaneReconnectErr {
+                        generation,
+                        host_ix,
+                        attempt,
+                        msg: mullion_ssh::route_pick::RouteError::<String>::NoneUsable(v)
+                            .to_string(),
+                        fatal: false,
+                    }
+                }
+            };
+            let _ = proxy.send_event(ev);
         });
         // 句柄存回属主标签,`wind_down` 才收得了口(见 `reconnect_tasks` 的
         // 文档)。取不到属主标签就当场 abort —— 与 `track_sftp_task` 同一套
@@ -15637,12 +15743,15 @@ impl ApplicationHandler<UserEvent> for App {
                 host_ix,
                 handle,
                 channels,
-            } => self.on_pane_reconnected(generation, host_ix, handle, channels),
+                index,
+                host_fp,
+            } => self.on_pane_reconnected(generation, host_ix, handle, channels, index, host_fp),
             UserEvent::PaneReconnectErr {
                 generation,
                 host_ix,
                 attempt,
                 msg,
+                fatal,
             } => {
                 self.reconnecting
                     .retain(|(g, h, _)| !(*g == generation && *h == host_ix));
@@ -15650,11 +15759,12 @@ impl ApplicationHandler<UserEvent> for App {
                     target: "mullion",
                     "世代 {generation} host {host_ix} 第 {attempt} 次重连失败: {msg}"
                 );
-                let next = attempt + 1;
-                if crate::reconnect::delay_for(next).is_some() {
+                if let Some(next) = crate::reconnect::next_attempt(attempt, fatal) {
                     self.spawn_reconnect(generation, host_ix, next);
                 } else {
-                    // 退避到顶:落回 `Disconnected`,交给用户决定重连还是关掉。
+                    // 退避到顶(或 F412 E2 换线路落到另一台机器):落回 `Disconnected`,
+                    // 交给用户决定重连还是关掉。**一律 `Disconnected`**:落成
+                    // `Reconnecting` 的话 `hosts_to_redial` 下一帧又会拨,E2 的「停下」就失效了。
                     if let Some(ws) = self
                         .tabs
                         .by_generation_mut(generation)
@@ -15669,7 +15779,7 @@ impl ApplicationHandler<UserEvent> for App {
                             .collect();
                         for id in ids {
                             if let Some(p) = ws.pane_mut(id) {
-                                p.status = crate::reconnect::status_after_failure(next);
+                                p.status = crate::shell::workspace::PaneStatus::Disconnected;
                                 p.emulator.feed(&crate::reconnect::give_up_notice_bytes());
                             }
                         }
@@ -20262,10 +20372,10 @@ fn pane_is_connected(p: &PaneState) -> bool {
     p.status == crate::shell::workspace::PaneStatus::Live && !p.host_pending
 }
 
-/// F402-C2:这条连接的节点键 —— 取拨号参数的**最终一跳**(`cfg` 的 user/host/port;
-/// `hops` 是跳板,不参与)。`cfg == None` 时无法确定节点。
+/// F402-C2:这条连接的节点键 —— 取拨号参数的**最终一跳**(当前线路的 user/host/port;
+/// `hops` 是跳板,不参与)。当前线路取不到时无法确定节点。
 fn host_node_key(h: &crate::shell::workspace::HostConn) -> Option<String> {
-    h.cfg.as_ref().map(|c| {
+    h.dial.current_cfg().map(|c| {
         crate::win_link::node_key_for(
             h.node_anchor.as_ref().map(|(a, p)| (a.as_str(), *p)),
             &c.user,
@@ -29858,6 +29968,36 @@ mod tests {
         );
     }
 
+    /// F412:`HostConn` 的每个生产点都冻结**整份**线路(含选中下标与原指纹),
+    /// 不是只存选中那条 —— 否则换节点挂上的连接重连时 D3 静默失效。
+    ///
+    /// 自证会变红:把任一处改成 `FrozenRoutes::new(route_pick::single(..), 0, None)`。
+    #[test]
+    fn every_host_conn_freezes_all_routes_of_its_dial_f412() {
+        let src = strip_comments(prod_src());
+        let n = src.matches("workspace::HostConn {").count();
+        let frozen = src
+            .matches(
+                "dial: crate::reconnect::FrozenRoutes::new(via.routes, via.index, via.host_fp)",
+            )
+            .count();
+        assert!(n >= 2);
+        assert_eq!(n, frozen, "HostConn 构造 {n} 处,冻结整份线路的 {frozen} 处");
+    }
+
+    /// F412:首次连接与换节点都经 `SameHostPolicy` 握手 —— 它记下的指纹是之后
+    /// 换线路重连的同机判据;漏包一处,那条连接重连就永远不换线路(`host_fp = None`)。
+    ///
+    /// 自证会变红:在 `spawn_rehost_on` 里直接把 `policy` 传给 `establish`。
+    #[test]
+    fn first_connect_and_rehost_record_the_host_fingerprint_f412() {
+        for sig in ["fn spawn_connect(", "fn spawn_rehost_on("] {
+            let body = strip_comments(body_of(prod_src(), sig));
+            assert!(body.contains("SameHostPolicy::new("), "{sig}");
+            assert!(body.contains("establish(&cfg, same)"), "{sig}");
+        }
+    }
+
     /// F411:文件标签的主机指纹按**实际连上的那条线路**查 known_hosts。查库里
     /// 第 1 条的话,经第 2 条线路连上的文件标签显示的是另一条记录的指纹。
     ///
@@ -38380,6 +38520,48 @@ mod tests {
             "重连仍读得到标签级 last_cfg —— 只要它还在这个函数里,\
              「取不到就落回 last_cfg」这种写法就会把 bug 原样带回来"
         );
+    }
+
+    /// F412:重连在冻结列表上经 `connect_via` 重选、经同机校验握手、连接失败作废备忘。
+    ///
+    /// 自证会变红(行为变异):把 `frozen.redial_cands()` 换成只取当前那条
+    /// (`route_pick::single(..)`),或删掉 `ledger.forget(`。
+    #[test]
+    fn reconnect_repicks_over_the_frozen_routes_f412() {
+        let body = strip_comments(body_of(prod_src(), "fn spawn_reconnect("));
+        assert!(body.contains("frozen.redial_cands()"), "{body}");
+        assert!(body.contains("route_pick::connect_via("), "{body}");
+        assert!(body.contains("SameHostPolicy::new("), "{body}");
+        assert!(body.contains("frozen.expect_for(i)"), "{body}");
+        assert!(body.contains("ledger.forget("), "{body}");
+        assert!(!body.contains("route_pick::single("), "{body}");
+    }
+
+    /// F412 E2:同机校验失败必须真的停下 —— 退避分支用 `next_attempt(attempt, fatal)`,
+    /// 且放弃时 pane 落 `Disconnected`(否则 `hosts_to_redial` 下一帧又拨)。
+    ///
+    /// 切的是 `user_event` 里的**处理分支**(`=> {` 起配平),不是枚举定义,也不是
+    /// `spawn_reconnect` 里构造事件的那两处。
+    ///
+    /// 自证会变红:处理分支里改回 `attempt + 1` + `delay_for(next)`,或放弃时按
+    /// 「还有没有下一次退避」算出 `Reconnecting`。
+    #[test]
+    fn a_reconnect_onto_another_machine_stops_the_round_f412() {
+        let src = prod_src();
+        let at = src
+            .match_indices("UserEvent::PaneReconnectErr {")
+            .map(|(i, _)| i)
+            .find(|&i| {
+                let head = &src[i..];
+                let close = head.find('}').unwrap_or(head.len());
+                head[close + 1..].trim_start().starts_with("=>")
+            })
+            .expect("找不到 PaneReconnectErr 的处理分支");
+        let arm = &src[at..];
+        let arm = brace_balanced_arm(&arm[arm.find("=>").unwrap() + 2..]);
+        assert!(arm.contains("next_attempt(attempt, fatal)"), "{arm}");
+        assert!(arm.contains("PaneStatus::Disconnected"), "{arm}");
+        assert!(!arm.contains("attempt + 1"), "{arm}");
     }
 
     /// **接线守护 / F128**:重连成功要走 `reattach_pane`(保留内容),
