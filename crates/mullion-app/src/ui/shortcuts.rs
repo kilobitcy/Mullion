@@ -269,6 +269,11 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "上 / 下移动选中",
     ),
     row(
+        Keys::Chord(ctrl(KeyName::Char('a'))),
+        SECTION_FILES,
+        "全选当前栏显示出来的条目",
+    ),
+    row(
         Keys::Text("Delete"),
         SECTION_FILES,
         "删除选中(远端栏,先确认)",

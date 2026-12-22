@@ -2406,6 +2406,34 @@ fn replace_target(
     ids.iter().position(|id| *id == want)
 }
 
+/// F37:`place_tab` 的标签栏部分。返回(是否就地替换, 被换下来的旧标签)——
+/// 旧标签交还调用方收口(`wind_down` 要 `App`)。
+///
+/// `take_focus`:就地替换后要不要切到它。后台批量恢复拨号传 `false` —— 标签栏
+/// 隐藏(`SHOW_TAB_BAR`)时,逐个抢焦点的结果是用户只看得到最后拨通的那个
+/// 标签,前面的分屏一闪而过。开新标签(`open`)恒成为活动标签,与此无关。
+///
+/// 自由函数,理由同 `replace_target`:`App` 在单测里造不出来。
+fn place_tab_into(
+    tabs: &mut shell::tabs::Tabs<TabContent>,
+    pending: Option<shell::tabs::TabId>,
+    title: String,
+    session_id: Option<SessionId>,
+    content: TabContent,
+    take_focus: bool,
+) -> (bool, Option<shell::tabs::Tab<TabContent>>) {
+    let ids: Vec<_> = tabs.iter().map(|t| t.id).collect();
+    let Some(ix) = replace_target(pending, &ids) else {
+        tabs.open(title, session_id, content);
+        return (false, None);
+    };
+    let old = tabs.replace(ids[ix], title, content);
+    if take_focus {
+        tabs.switch_to_index(ix);
+    }
+    (true, old)
+}
+
 /// F153:自动串行拨号该轮到哪个占位标签。`None` = 没有下一条了。
 ///
 /// 自由函数,理由同 `replace_target`:`App` 要 `EventLoopProxy`,单测里造不出来。
@@ -5202,29 +5230,31 @@ impl App {
     /// 占位标签在拨号途中被用户关掉了也**不能把连接丢掉**:那是「点了重连,
     /// 什么都没发生」,跟 `ConnectErr`/host_key 那些故意不静默失败的路径
     /// 不一致。此时退回开新标签。
+    ///
+    /// `take_focus` 见 `place_tab_into`。
     fn place_tab(
         &mut self,
         pending: Option<&PendingRestore>,
         title: String,
         session_id: Option<SessionId>,
         content: TabContent,
+        take_focus: bool,
     ) -> bool {
-        let ids: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
-        let target = replace_target(pending.map(|p| p.tab_id), &ids).map(|ix| (ids[ix], ix));
-        let Some((id, ix)) = target else {
-            self.tabs.open(title, session_id, content);
-            return false;
-        };
-        if let Some(old) = self.tabs.replace(id, title, content) {
+        let (replaced, old) = place_tab_into(
+            &mut self.tabs,
+            pending.map(|p| p.tab_id),
+            title,
+            session_id,
+            content,
+            take_focus,
+        );
+        if let Some(old) = old {
             // 占位标签没有连接、没有 sftp task,`wind_down` 对它是空操作;
             // 照样调是为了「所有被丢弃的标签都过收口」这条不留缺口。
             self.win_link_tab_gone(&old);
             wind_down(old);
         }
-        // 跟 `open` 对齐:连上之后焦点落到这个标签。`spawn_fresh_panes`
-        // 取的是**活动标签**的 cfg,不切过去的话恢复分屏会开到别的标签上。
-        self.tabs.switch_to_index(ix);
-        true
+        replaced
     }
 
     /// F37:占位标签上按了「重连」(或菜单里「全部重连」轮到它)。
@@ -6245,8 +6275,15 @@ impl App {
         // `self.ui`/`self.spawn_fresh_panes` 都要 `&mut self`,不能跟它同时活着。
         enum Outcome {
             Noop,
-            Closed { generation: u64, id: PaneId },
-            Opened { id: PaneId, missing_cwd: bool },
+            Closed {
+                generation: u64,
+                id: PaneId,
+            },
+            Opened {
+                generation: u64,
+                id: PaneId,
+                missing_cwd: bool,
+            },
         }
         let outcome = {
             let Some(t) = self.active_term_mut() else {
@@ -6271,7 +6308,11 @@ impl App {
                     );
                     let missing_cwd = cwd.is_none();
                     match t.ws.open_drawer(cwd) {
-                        Some(id) => Outcome::Opened { id, missing_cwd },
+                        Some(id) => Outcome::Opened {
+                            generation: t.ws.generation(),
+                            id,
+                            missing_cwd,
+                        },
                         None => Outcome::Noop,
                     }
                 }
@@ -6284,7 +6325,11 @@ impl App {
                 self.win_link_leave(generation, &[id]);
                 mark_ui_dirty!(self.ui_dirty);
             }
-            Outcome::Opened { id, missing_cwd } => {
+            Outcome::Opened {
+                generation,
+                id,
+                missing_cwd,
+            } => {
                 mark_ui_dirty!(self.ui_dirty);
                 // F286:真开出了格子才交出 egui 的键盘焦点。
                 if let Some(ctx) = &egui_ctx {
@@ -6294,7 +6339,7 @@ impl App {
                     self.ui
                         .set_error("抽屉未能定位到父分屏的目录,停在登录目录".to_string());
                 }
-                self.spawn_fresh_panes(vec![id], focus_host_ix);
+                self.spawn_fresh_panes(generation, vec![id], focus_host_ix);
             }
         }
     }
@@ -8570,6 +8615,23 @@ impl App {
                 if s.as_str() == "v" {
                     if self.panel_active_column(generation) == Some(PanelColumn::Remote) {
                         self.dispatch_panel_action(generation, FileAction::ClipPaste);
+                    }
+                    return;
+                }
+                // F415:Ctrl+A 全选当前栏画出来的行(两栏都行,同 ↑/↓)。
+                // 远端栏正展示搜索结果(F278)时不动:那时文件列表被取代了,
+                // 全选的是看不见的行,紧接着一个 Delete 就删错。
+                if s.eq_ignore_ascii_case("a") {
+                    if let Some(files) = self
+                        .tabs
+                        .by_generation_mut(generation)
+                        .and_then(|t| t.content.files_panel_mut())
+                    {
+                        let hidden_by_find = files.active_column == PanelColumn::Remote
+                            && files.find.as_ref().is_some_and(|f| f.walk.is_some());
+                        if !hidden_by_find && files.active_state_mut().select_all() {
+                            mark_ui_dirty!(self.ui_dirty);
+                        }
                     }
                     return;
                 }
@@ -12473,6 +12535,9 @@ impl App {
                 }
             }
         }
+        // F148/F153:后台串行恢复拨号(`user_initiated == false`)就地替换占位
+        // 标签时不抢焦点 —— 停在存盘时那个标签(`restore_tabs` 已切好)。
+        let take_focus = ticket.user_initiated;
         let cfg = Some(via.cfg.clone());
         let mut automation = ticket.automation;
         // E2:标签标题优先取会话名,退回 `user@host`(见 `tab_title`
@@ -12548,6 +12613,7 @@ impl App {
                         .as_ref()
                         .map_or_else(|| (String::new(), 0), |c| (c.host.clone(), c.port)),
                 })),
+                take_focus,
             );
             self.ui.close_session_manager();
             mark_ui_dirty!(self.ui_dirty);
@@ -12665,6 +12731,7 @@ impl App {
                 leaf_detach: Vec::new(),
                 pending_reveal: None,
             })),
+            take_focus,
         );
         // F37/F160:是重连一个占位标签 → 把上次的分屏形状搭回来,给每个叶子
         // 按它**自己**的身份分派:同一条会话的在已有连接上开 channel(F35 那条路),
@@ -12792,7 +12859,7 @@ impl App {
         // F255:`Some(0)` 是写死的,**不是**「取焦点那台」—— `LeafPlan::SameHost`
         // 的定义就是「跟这个标签的主连接同一台」,而主连接恒在 `hosts[0]`
         // (F128 重连是就地替换,不 push)。恢复途中焦点在哪跟这件事无关。
-        self.spawn_fresh_panes(same_host, Some(0));
+        self.spawn_fresh_panes(generation, same_host, Some(0));
         self.drive_restore_dial();
     }
 
@@ -12867,22 +12934,37 @@ impl App {
         let before = self.active_ws().map(win_pane_roster);
         if let Some(t) = self.active_term_mut() {
             if let Some(fresh) = apply_layout_actions(&mut t.ws, egui_ctx.as_ref(), actions) {
+                let generation = t.ws.generation();
                 mark_ui_dirty!(self.ui_dirty);
                 self.win_link_leave_vanished(before);
-                self.spawn_fresh_panes(fresh, focus_host_ix);
+                self.spawn_fresh_panes(generation, fresh, focus_host_ix);
             }
         }
     }
 
     /// `focus_host_ix`(F255)= 发起这次分屏时**焦点那块挂在哪台**上。由调用方
     /// 给,理由见 `host_for_fresh`(取的时机不是「现在」)。
-    fn spawn_fresh_panes(&mut self, fresh: Vec<PaneId>, focus_host_ix: Option<usize>) {
+    ///
+    /// `generation` = 这些叶子**所属标签**的世代号,由调用方给 —— 后台恢复拨号
+    /// 不抢焦点(F148/F153),那时属主标签不一定是活动标签。
+    fn spawn_fresh_panes(
+        &mut self,
+        generation: u64,
+        fresh: Vec<PaneId>,
+        focus_host_ix: Option<usize>,
+    ) {
         if fresh.is_empty() {
             return;
         }
-        // **取活动标签自己的 cfg**,不是「最近一次连接的」—— 否则在标签 A 上
+        // **取属主标签自己的 cfg**,不是「最近一次连接的」—— 否则在标签 A 上
         // 分屏会拿标签 B 的 term/尺寸去开 channel(S2 把 last_cfg 搬进标签的理由)。
-        let Some(t) = self.active_term() else { return };
+        let Some(t) = self
+            .tabs
+            .by_generation(generation)
+            .and_then(|t| t.content.as_terminal())
+        else {
+            return;
+        };
         let ws = &t.ws;
         // C1:开 channel 是异步的,回来时用户可能已经断开重连、换了一个新
         // `Workspace`(`next_id` 重新从 2 计数,`id` 会撞号)。把发起时刻的
@@ -23185,6 +23267,27 @@ mod tests {
             "Ctrl+Shift+N 没接上"
         );
         assert!(arm.contains("FileAction::BeginNewFile"), "Ctrl+N 被改坏了");
+    }
+
+    /// **接线守护 / F415**:`Ctrl+A` 在 `handle_panel_key` 的 Ctrl 段里接到
+    /// `PaneState::select_all`,且远端栏在展示搜索结果时不动(全选看不见的
+    /// 行,紧接着 Delete 就删错)。
+    ///
+    /// 自证会变红:删掉那一支;或把 `walk.is_some()` 那道门删掉。
+    #[test]
+    fn ctrl_a_in_the_files_panel_selects_all_shown_rows_but_not_under_search_hits() {
+        let body = strip_comments(body_of(prod_src(), "fn handle_panel_key("));
+        let at = body
+            .find(r#"s.eq_ignore_ascii_case("a")"#)
+            .expect("handle_panel_key 没接 Ctrl+A");
+        let arm = &body[at..at + body[at..].find("return;").expect("Ctrl+A 那支没 return")];
+        assert!(arm.contains(".select_all()"), "Ctrl+A 没调 select_all");
+        assert!(
+            arm.contains("walk.is_some()"),
+            "搜索结果取代列表时 Ctrl+A 仍会全选看不见的行"
+        );
+        let ctrl = body.find("if mods.control_key()").expect("找不到 Ctrl 段");
+        assert!(ctrl < at, "Ctrl+A 不在 Ctrl 段里 —— 裸 a 会被当成全选");
     }
 
     /// **接线守护 / F292**:`handle_panel_key` 把裸字符键交给
@@ -36060,6 +36163,86 @@ mod tests {
         use super::replace_target;
         use crate::shell::tabs::TabId;
         assert_eq!(replace_target(None, &[TabId(10), TabId(20)]), None);
+    }
+
+    /// F148/F153 实报(v0.1.169):恢复「2 个标签 · 3 块分屏」的现场,后台串行
+    /// 拨号每连上一个标签就把焦点切过去 —— 标签栏是隐藏的(`SHOW_TAB_BAR`),
+    /// 用户看到的是前一个标签的两块分屏一闪而过,最后只剩最后拨通的那个单屏。
+    ///
+    /// 判据:后台批量拨号(`take_focus == false`)就地替换后,活动标签**还是
+    /// 原来那个**;用户当帧点的重连(`true`)照旧切过去。
+    ///
+    /// 自证会变红:把 `place_tab_into` 里的 `if take_focus` 去掉(恒切)。
+    #[test]
+    fn a_background_restore_dial_does_not_steal_focus_from_the_saved_active_tab() {
+        use super::place_tab_into;
+        let mut tabs = crate::shell::tabs::Tabs::default();
+        let first = tabs.open("a".into(), Some(SessionId(1)), restored_tab(1, 2));
+        let second = tabs.open("x270".into(), Some(SessionId(2)), restored_tab(2, 1));
+        // 存盘时用户在看第一个标签。
+        tabs.switch_to_index(0);
+
+        let (replaced, old) = place_tab_into(
+            &mut tabs,
+            Some(second),
+            "x270".into(),
+            Some(SessionId(2)),
+            restored_tab(2, 1),
+            false,
+        );
+        assert!(replaced && old.is_some(), "该就地替换第二个标签");
+        assert_eq!(
+            tabs.active().map(|t| t.id),
+            Some(first),
+            "后台恢复拨号把焦点抢到了刚连上的标签"
+        );
+
+        let (replaced, _) = place_tab_into(
+            &mut tabs,
+            Some(second),
+            "x270".into(),
+            Some(SessionId(2)),
+            restored_tab(2, 1),
+            true,
+        );
+        assert!(replaced);
+        assert_eq!(
+            tabs.active().map(|t| t.id),
+            Some(second),
+            "用户手点的重连应切到那个标签"
+        );
+    }
+
+    /// **接线守护**:上一条的判据要真接上。
+    ///
+    /// - `ConnectOk` 两处 `place_tab` 都带 `take_focus`,且它取自票上的
+    ///   `user_initiated`(后台串行恢复拨号恒 `false`)。
+    /// - 不抢焦点之后,恢复分屏的同机叶子属主标签不一定是活动标签 ——
+    ///   `spawn_fresh_panes` 再取活动标签,就会把 channel 开到别的标签的连接上。
+    ///
+    /// 自证会变红:把 `take_focus` 改成 `true`;或把 `spawn_fresh_panes` 里的
+    /// `by_generation(generation)` 换回 `self.active_term()`。
+    #[test]
+    fn restore_dials_keep_focus_and_fresh_panes_follow_their_own_tab() {
+        let ok = strip_comments(body_of(prod_src(), concat!("fn accept_", "connect_ok(")));
+        assert!(
+            ok.contains("let take_focus = ticket.user_initiated;"),
+            "take_focus 没取自票上的 user_initiated"
+        );
+        assert_eq!(
+            ok.matches("take_focus,").count(),
+            2,
+            "两处 place_tab 没都把 take_focus 传进去"
+        );
+        let fresh = strip_comments(body_of(prod_src(), "fn spawn_fresh_panes("));
+        assert!(
+            fresh.contains(".by_generation(generation)"),
+            "spawn_fresh_panes 没按属主标签取连接"
+        );
+        assert!(
+            !fresh.contains("active_term"),
+            "spawn_fresh_panes 又去取活动标签了 —— 后台恢复的分屏会开到别的标签上"
+        );
     }
 
     /// 占位标签在拨号途中被用户关掉了:退回开新标签,**不能把连上的东西丢掉**

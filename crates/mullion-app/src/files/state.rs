@@ -612,6 +612,24 @@ impl PaneState {
         self.select_only(name);
     }
 
+    /// F415:Ctrl+A 全选。返回有没有选中任何东西(空目录 `false`)。
+    ///
+    /// 取 `rows()` 不取 `entries`,理由同 `click_row` 的范围选择:关着隐藏
+    /// 文件时,全选后按 Delete 不该删到一条用户从没见过的 `.env`。
+    /// 光标已在可见行上就不动(用户正看着它);否则落到第一行,锚点跟光标走。
+    pub fn select_all(&mut self) -> bool {
+        let names: Vec<RemotePath> = self.rows().into_iter().map(|e| e.name.clone()).collect();
+        let Some(first) = names.first().cloned() else {
+            return false;
+        };
+        if !self.cursor.as_ref().is_some_and(|c| names.contains(c)) {
+            self.cursor = Some(first);
+        }
+        self.anchor = self.cursor.clone();
+        self.selected = names.into_iter().collect();
+        true
+    }
+
     /// 只选这一条,光标与锚点都落到它上面。
     pub fn select_only(&mut self, name: &RemotePath) {
         self.selected.clear();
@@ -1719,5 +1737,34 @@ mod tests {
         // 超过累积窗口,不然第二键会接在「.」后面变成找 `.b` 开头。
         assert!(st.type_ahead('b', t0 + std::time::Duration::from_millis(2000)));
         assert_eq!(st.cursor.as_ref().map(|c| c.as_bytes()), Some(&b"bin"[..]));
+    }
+
+    /// F415:Ctrl+A 全选**画得出来的行** —— 隐藏项关着时 `.env` 不进选中集,
+    /// 否则全选后按 Delete 会删掉用户从没见过的文件。光标已在某行就不动,
+    /// 没有光标落到第一行(F2/Enter 等单目标操作要有个对象)。
+    ///
+    /// 自证会变红:把 `select_all` 里的 `self.rows()` 换成 `self.entries`。
+    #[test]
+    fn select_all_takes_only_the_rows_that_are_shown() {
+        let mut st = PaneState::new(rp("/"));
+        st.show_hidden = false;
+        st.entries = vec![
+            e(".env", EntryKind::File),
+            e("a", EntryKind::File),
+            e("b", EntryKind::Dir),
+        ];
+        st.load = Load::Ready;
+        assert!(st.select_all());
+        assert_eq!(st.selected_paths(), vec![rp("a"), rp("b")]);
+        assert!(!st.is_selected(&rp(".env")), "隐藏项被全选进去了");
+        assert_eq!(st.cursor, Some(rp("a")), "没有光标时落到第一行");
+
+        st.cursor = Some(rp("b"));
+        assert!(st.select_all());
+        assert_eq!(st.cursor, Some(rp("b")), "已有光标不该被挪走");
+
+        st.entries.clear();
+        st.clear_selection();
+        assert!(!st.select_all(), "空目录没什么可选");
     }
 }
