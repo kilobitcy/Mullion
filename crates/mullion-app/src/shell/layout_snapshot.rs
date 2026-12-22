@@ -242,6 +242,23 @@ pub fn usable(mut layout: SavedLayout, known: &dyn Fn(SessionId) -> bool) -> Sav
     layout
 }
 
+/// F417:一个窗口只有一个标签 —— 现场只取存盘时的**活动**标签,其余丢掉。
+///
+/// 旧版本(标签栏已隐藏但仍会开新标签)写出的多标签记录里,非活动标签是用户
+/// 看不见的那些;恢复它们只会再造出看不见的标签。先于 [`usable`] 调:后者
+/// 丢标签时不修正 `active_tab`,先筛会让下标指到别的标签上。
+/// `active_tab` 越界(手改过)时取第一个。
+pub fn active_only(mut layout: SavedLayout) -> SavedLayout {
+    let ix = if layout.active_tab < layout.tabs.len() {
+        layout.active_tab
+    } else {
+        0
+    };
+    layout.tabs = layout.tabs.into_iter().nth(ix).into_iter().collect();
+    layout.active_tab = 0;
+    layout
+}
+
 /// 焦点叶子序号夹回合法范围。越界 = 树被改小了,焦点落回第一个叶子。
 pub fn sane_focus_leaf(focus_leaf: usize, leaves: usize) -> usize {
     if leaves == 0 || focus_leaf >= leaves {
@@ -666,6 +683,51 @@ mod tests {
 
     fn one_leaf() -> Vec<SavedNodeEntry> {
         vec![SavedNodeEntry::leaf()]
+    }
+
+    /// F417 实报:「2 个标签 · 5 块分屏」的现场,屏幕上只有活动标签那 3 块,
+    /// 另一个标签是看不见的。恢复只取活动标签。
+    #[test]
+    fn only_the_active_tab_of_a_multi_tab_record_comes_back_f417() {
+        let three = vec![
+            SavedNodeEntry::split(SavedDir::Horizontal, 0.33),
+            SavedNodeEntry::leaf(),
+            SavedNodeEntry::split(SavedDir::Horizontal, 0.5),
+            SavedNodeEntry::leaf(),
+            SavedNodeEntry::leaf(),
+        ];
+        let two = vec![
+            SavedNodeEntry::split(SavedDir::Horizontal, 0.5),
+            SavedNodeEntry::leaf(),
+            SavedNodeEntry::leaf(),
+        ];
+        let layout = SavedLayout {
+            schema_version: 1,
+            active_tab: 1,
+            updated_at: 0,
+            window: None,
+            tabs: vec![tab(9, two), tab(17, three)],
+        };
+        let got = active_only(layout);
+        assert_eq!(got.tabs.len(), 1);
+        assert_eq!(got.tabs[0].session_id, SessionId(17), "取的不是活动标签");
+        assert_eq!(got.active_tab, 0);
+        assert_eq!(leaf_count(&got.tabs[0].tree), Some(3));
+
+        // 越界(手改过)取第一个;空表仍是空表。
+        let odd = SavedLayout {
+            schema_version: 1,
+            active_tab: 7,
+            updated_at: 0,
+            window: None,
+            tabs: vec![tab(1, one_leaf()), tab(2, one_leaf())],
+        };
+        assert_eq!(active_only(odd).tabs[0].session_id, SessionId(1));
+        let empty = SavedLayout {
+            tabs: vec![],
+            ..active_only(SavedLayout::default())
+        };
+        assert!(active_only(empty).tabs.is_empty());
     }
 
     /// E6:会话被删了的标签丢掉,**其余照常恢复**。

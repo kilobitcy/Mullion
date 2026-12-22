@@ -866,6 +866,10 @@ enum RehostKind {
     UserPicked,
     /// F162 串行恢复队列:这块叶子还没有 `PaneState`,这是它的第一条 channel。
     RestoreFirstMount,
+    /// F417:窗口已有终端标签时从会话管理器「连接」—— 拆出来的新分屏拨这条会话。
+    /// 与换节点的唯一差别是跑会话的**全套**登录后命令(含 tmux):这是一次连接,
+    /// 不是给已有 pane 换机器。`skip_automation` = 右键「连接(跳过自动化)」。
+    NewSession { skip_automation: bool },
 }
 
 /// 一次在途的换节点。真正换挂要等 `PaneRehosted` 抵达,而那条事件带不动
@@ -2263,15 +2267,16 @@ fn history_rows_of(
 ) -> Vec<crate::ui::history::HistoryRow> {
     let mut out = Vec::new();
     for e in entries {
+        // F417:摘要描述的必须是**点下去会恢复的东西** —— 恢复只取活动标签
+        // (`restore_tabs`),这里同一个口径,不然又是「写 5 块、实际 3 块」。
+        let active = crate::shell::layout_snapshot::active_only(e.layout.clone());
         let usable = match known {
-            Some(k) => {
-                crate::shell::layout_snapshot::usable(e.layout.clone(), &|id| k.contains(&id))
-            }
-            None => e.layout.clone(),
+            Some(k) => crate::shell::layout_snapshot::usable(active.clone(), &|id| k.contains(&id)),
+            None => active.clone(),
         };
         // 丢了几个标签。**取差值而不是「有没有丢」**:用户要知道的是
         // 「四个里没了一个」还是「四个全没了」,那是两个不同的决定。
-        let dropped = e.layout.tabs.len().saturating_sub(usable.tabs.len());
+        let dropped = active.tabs.len().saturating_sub(usable.tabs.len());
         // F315:pane 的 tmux 名反查项目(同 `project_tmux_name` 的推导口径)。
         let briefs: Vec<crate::ui::history::TabBrief> = usable
             .tabs
@@ -2424,6 +2429,17 @@ fn place_tab_into(
 ) -> (bool, Option<shell::tabs::Tab<TabContent>>) {
     let ids: Vec<_> = tabs.iter().map(|t| t.id).collect();
     let Some(ix) = replace_target(pending, &ids) else {
+        // F417:窗口已经有标签了 —— 不许再长出第二个(标签栏隐藏,它看不见、
+        // 点不到)。入口处已按 `placement::place` 分流,能走到这里的只剩拨号
+        // 途中窗口里冒出了标签的竞态(launcher 上连点两条)。新内容原样交还
+        // 调用方收口,`(false, Some(_))` 即「被拒」。
+        if !tabs.is_empty() {
+            let keep = tabs.active_index();
+            tabs.open(title, session_id, content);
+            let gone = tabs.close(tabs.len() - 1);
+            tabs.switch_to_index(keep);
+            return (false, gone);
+        }
         tabs.open(title, session_id, content);
         return (false, None);
     };
@@ -2432,6 +2448,21 @@ fn place_tab_into(
         tabs.switch_to_index(ix);
     }
     (true, old)
+}
+
+/// F417:窗口里此刻那个标签的形态(`placement::place` 的入参)。
+///
+/// 看的是**活动**标签:一个窗口只该有一个标签,活动的就是它;万一历史遗留
+/// 了多个,用户能操作的也只有活动那个。
+fn placement_current_of(tabs: &shell::tabs::Tabs<TabContent>) -> shell::placement::Current {
+    use shell::placement::Current;
+    match tabs.active().map(|t| &t.content) {
+        None => Current::Empty,
+        Some(TabContent::Terminal(t)) => Current::Terminal {
+            panes: mullion_core::layout::leaves(&t.ws.tree_without_drawers().0).len(),
+        },
+        Some(_) => Current::Other,
+    }
 }
 
 /// F153:自动串行拨号该轮到哪个占位标签。`None` = 没有下一条了。
@@ -5249,6 +5280,15 @@ impl App {
             take_focus,
         );
         if let Some(old) = old {
+            // F417:没替换却交还了标签 = 新连接被拒(窗口里已有标签),
+            // 收掉的是刚拨通的这条,说一声。
+            if !replaced {
+                log::info!(target: "mullion", "F417:窗口已有标签,放弃这条新连接");
+                self.ui.set_toast(
+                    crate::ui::toast::Kind::Warn,
+                    "窗口里已经有标签了,这次连接没有打开",
+                );
+            }
             // 占位标签没有连接、没有 sftp task,`wind_down` 对它是空操作;
             // 照样调是为了「所有被丢弃的标签都过收口」这条不留缺口。
             self.win_link_tab_gone(&old);
@@ -5504,6 +5544,8 @@ impl App {
             .store
             .as_ref()
             .map_or(Vec::new(), |s| s.list().iter().map(|r| r.id).collect());
+        // F417:只取活动标签,一个窗口只有一个标签。
+        let saved = crate::shell::layout_snapshot::active_only(saved);
         let usable = crate::shell::layout_snapshot::usable(saved, &|id| known.contains(&id));
         if usable.tabs.is_empty() {
             return;
@@ -5612,6 +5654,15 @@ impl App {
     /// **窗口几何不套用**(X8/D13):窗口已经建好了,再跳一次位置只会让人
     /// 眼花。
     fn restore_history(&mut self, id: &str) {
+        // F417:一个窗口只有一个标签。已有标签时再追加 = 前面那个被藏起来
+        // (标签栏隐藏,看不见、点不到,连接却一直挂着)。
+        if !self.tabs.is_empty() {
+            self.ui.set_toast(
+                crate::ui::toast::Kind::Warn,
+                crate::shell::placement::REFUSE_RESTORE,
+            );
+            return;
+        }
         let Some(dir) = crate::shell::store::config_dir() else {
             return;
         };
@@ -13151,6 +13202,14 @@ impl App {
         // F225①:活动标签不是终端(launcher 态一块 pane 都没有,或当前是
         // 文件标签)—— **开一个新标签**,而不是报错。launcher 上那份项目
         // 列表正是本功能的主入口,那里恒走这一支。
+        // F417:活动标签是文件/占位标签时原来也开新标签 —— 它会把那个标签藏起来。
+        if self.active_ws().is_none() && !self.tabs.is_empty() {
+            self.ui.set_toast(
+                crate::ui::toast::Kind::Warn,
+                crate::shell::placement::REFUSE_OTHER,
+            );
+            return;
+        }
         let target = match self.active_ws().map(|ws| (ws.generation(), ws.focus())) {
             None => ProjectTarget::NewTab,
             Some((generation, focus)) => ProjectTarget::Pane {
@@ -13511,6 +13570,38 @@ impl App {
         self.spawn_connect(routes, false, Some(node), false, Some(p), true);
     }
 
+    /// F417:窗口已有终端标签时连接一条会话 —— 按 `grow_preset` 多长一块分屏,
+    /// 新的那块走换节点链路拨这条会话(F188:叶子先占位、拨通再挂 `PaneState`)。
+    /// 调用方已用 `placement::place` 判过「是终端且未满」。
+    fn connect_into_split(&mut self, session: SessionId, skip_automation: bool) {
+        let grown = self.active_term_mut().and_then(|t| {
+            let panes = mullion_core::layout::leaves(&t.ws.tree_without_drawers().0).len();
+            let preset = crate::shell::placement::grow_preset(panes)?;
+            let fresh = t.ws.apply_preset(preset);
+            Some((t.ws.generation(), fresh))
+        });
+        let Some((generation, fresh)) = grown else {
+            self.ui.set_toast(
+                crate::ui::toast::Kind::Warn,
+                crate::shell::placement::REFUSE_FULL,
+            );
+            return;
+        };
+        self.ui.close_session_manager();
+        mark_ui_dirty!(self.ui_dirty);
+        self.request_ui_redraw();
+        let kind = RehostKind::NewSession { skip_automation };
+        for pane in fresh {
+            if !self.spawn_rehost_on(generation, pane, session, kind, None) {
+                // 拨号没发出去(错误已经报了):收回刚拆出来的那块,不留一格永远
+                // 「连接中」的空分屏。
+                if let Some(t) = self.active_term_mut() {
+                    t.ws.close_pane(pane);
+                }
+            }
+        }
+    }
+
     #[must_use]
     fn spawn_rehost_on(
         &mut self,
@@ -13562,9 +13653,20 @@ impl App {
                         None | Some(mullion_store::TmuxChoice::Off)
                     )
             });
-        let plan = resolved
-            .as_ref()
-            .and_then(|r| crate::automation::plan_for_rehost(&r.automation, project.as_ref()));
+        let plan = match kind {
+            // F417:一次新连接,照会话管理器开新标签时那份全套计划(含 tmux)。
+            RehostKind::NewSession {
+                skip_automation: true,
+            } => None,
+            RehostKind::NewSession { .. } => resolved.as_ref().and_then(|r| {
+                crate::automation::pending_for(Some(session), |_| {
+                    Some((r.automation.clone(), label.clone()))
+                })
+            }),
+            _ => resolved
+                .as_ref()
+                .and_then(|r| crate::automation::plan_for_rehost(&r.automation, project.as_ref())),
+        };
         if overrode_tmux_off {
             self.ui.set_toast(
                 crate::ui::toast::Kind::Warn,
@@ -19398,14 +19500,22 @@ impl ApplicationHandler<UserEvent> for App {
                             // 里写」这条约定才不会漂到另一条在途连接上)。失败支
                             // (配置坏了走 Err)压根不发票,自然也带不走它。
                             // F258:双击行/点「连接」按钮,当帧动作。
-                            self.spawn_connect(
-                                routes,
-                                wants_sftp,
-                                Some(id),
-                                skip_automation,
-                                None,
-                                true,
-                            );
+                            // F417:窗口已有标签时不开第二个(看不见),拆新分屏或拒绝。
+                            use crate::shell::placement::{place, Placement};
+                            match place(placement_current_of(&self.tabs), wants_sftp) {
+                                Placement::NewTab => self.spawn_connect(
+                                    routes,
+                                    wants_sftp,
+                                    Some(id),
+                                    skip_automation,
+                                    None,
+                                    true,
+                                ),
+                                Placement::Split => self.connect_into_split(id, skip_automation),
+                                Placement::Refuse(msg) => {
+                                    self.ui.set_toast(crate::ui::toast::Kind::Warn, msg)
+                                }
+                            }
                         }
                         Some(Err(e)) => self.ui.set_error(e.to_string()),
                         None => {}
@@ -19899,7 +20009,8 @@ fn rehost_pane(
 /// 只动分屏焦点,不动 egui 的输入焦点:此刻输入焦点若在文件侧栏,本片不
 /// 把它抢回终端(那是另一类语义,用户没要)。
 fn focus_after_rehost(ws: &mut Workspace, id: PaneId, kind: RehostKind) {
-    if kind == RehostKind::UserPicked {
+    // F417:新会话进新分屏同样是用户当帧的点击,焦点跟过去。
+    if matches!(kind, RehostKind::UserPicked | RehostKind::NewSession { .. }) {
         ws.set_focus(id);
     }
 }
@@ -19912,7 +20023,8 @@ fn focus_after_rehost(ws: &mut Workspace, id: PaneId, kind: RehostKind) {
 ///   pane 拨通后既没有记录也没有计划(恢复拨号传 `None`),静默只进 shell。
 ///   同节点叶子不走这条路,所以症状表现为「多屏恢复时跨节点的那块不接 tmux」。
 fn rehost_voids_attach_intent(kind: RehostKind) -> bool {
-    kind == RehostKind::UserPicked
+    // F417:新拆出来的分屏本来没有记录;即使有也是别人的,作废。
+    matches!(kind, RehostKind::UserPicked | RehostKind::NewSession { .. })
 }
 
 /// F341:一次换节点成功之后,侧栏的 SFTP 要不要跟着重新同步。
@@ -32935,6 +33047,49 @@ mod tests {
     }
 
     /// 一条记录:一个标签,挂在 `session_id` 上。
+    /// F417 实报复现:记录里「LLY」2 块(非活动,看不见)+「Brain」3 块(活动),
+    /// 摘要写的是「2 个标签 · 5 块分屏」,屏幕上只有 3 块。摘要必须与恢复同口径。
+    ///
+    /// 自证会变红:把 `history_rows_of` 里的 `active_only(..)` 换成 `e.layout.clone()`。
+    #[test]
+    fn the_history_row_counts_only_the_tab_that_will_come_back_f417() {
+        use mullion_store::{SavedDir, SavedNodeEntry, SavedTab, SavedTabKind};
+        let split = |n: usize| {
+            let mut v = Vec::new();
+            for _ in 1..n {
+                v.push(SavedNodeEntry::split(SavedDir::Horizontal, 0.5));
+            }
+            for _ in 0..n {
+                v.push(SavedNodeEntry::leaf());
+            }
+            v
+        };
+        let t = |id: u64, title: &str, n: usize| SavedTab {
+            kind: SavedTabKind::Terminal,
+            session_id: SessionId(id),
+            title: title.into(),
+            focus_leaf: 0,
+            tree: split(n),
+        };
+        let e = mullion_store::HistoryEntry {
+            id: "x".into(),
+            layout: mullion_store::SavedLayout {
+                schema_version: 1,
+                active_tab: 1,
+                updated_at: 999_000,
+                window: None,
+                tabs: vec![t(9, "LLY", 2), t(17, "Brain", 3)],
+            },
+            alive: true,
+        };
+        let rows = history_rows_of(&[e], None, &[], 1_000_000);
+        assert!(rows[0].head.ends_with(" · 3 块分屏"), "{}", rows[0].head);
+        assert!(!rows[0].head.contains("个标签"), "{}", rows[0].head);
+        assert!(!rows[0].detail.contains("LLY"), "看不见的标签进了摘要");
+        // 非活动标签不是「会话被删」,不该报丢了几个。
+        assert_eq!(rows[0].note, "另一个窗口正在使用");
+    }
+
     fn history_entry(id: &str, session_id: u64, alive: bool) -> mullion_store::HistoryEntry {
         use mullion_store::{SavedNodeEntry, SavedTab, SavedTabKind};
         mullion_store::HistoryEntry {
@@ -36156,13 +36311,95 @@ mod tests {
         assert_eq!(replace_target(Some(TabId(30)), &ids), Some(2));
     }
 
-    /// F36 不许被 F37 破坏:**普通连接**(没有在途的重连)照旧开新标签,
-    /// 不顶掉任何已有标签——顶掉的话在标签 A 上连 B 会把 A 那条连接掐掉。
+    /// F36 不许被 F37 破坏:**普通连接**(没有在途的重连)不顶掉任何已有标签
+    /// ——顶掉的话在标签 A 上连 B 会把 A 那条连接掐掉。(F417 起它也不再开第二个
+    /// 标签,见下一条。)
     #[test]
     fn connecting_without_a_pending_restore_still_opens_a_new_tab() {
         use super::replace_target;
         use crate::shell::tabs::TabId;
         assert_eq!(replace_target(None, &[TabId(10), TabId(20)]), None);
+    }
+
+    /// **接线守护 / F417**:三个会长出第二个标签的入口都要过闸。
+    /// - 会话管理器「连接」必须先过 `placement::place`,不许直接 `spawn_connect`;
+    /// - 恢复现场在窗口已有标签时拒绝;
+    /// - 打开项目时活动标签不是终端(文件/占位)也拒绝,不另开标签。
+    ///
+    /// 自证会变红:把连接分支改回无条件 `self.spawn_connect(`;或删掉
+    /// `restore_history` / `dial_project` 开头的那道 `is_empty()` 闸。
+    #[test]
+    fn every_entry_that_could_grow_a_hidden_tab_is_gated_f417() {
+        let src = prod_src();
+        let at = src
+            .find("if let Some(id) = self.ui.connect_request.take()")
+            .expect("找不到会话管理器的连接分支");
+        let end = at
+            + src[at..]
+                .find("host_key_reply")
+                .expect("连接分支之后的锚点变了");
+        let connect = &src[at..end];
+        let gate = connect
+            .find("place(placement_current_of(&self.tabs), wants_sftp)")
+            .expect("连接分支没过 placement::place");
+        let dial = connect
+            .find("self.spawn_connect(")
+            .expect("连接分支不再拨号");
+        assert!(gate < dial, "spawn_connect 在闸之前");
+        assert!(connect.contains("Placement::Split => self.connect_into_split("));
+
+        let restore = body_of(src, "fn restore_history(");
+        let guard = restore
+            .find("if !self.tabs.is_empty()")
+            .expect("restore_history 没有已有标签的闸");
+        assert!(guard < restore.find("self.restore_tabs(").unwrap());
+
+        let project = body_of(src, "fn dial_project(");
+        assert!(
+            project.contains("self.active_ws().is_none() && !self.tabs.is_empty()"),
+            "打开项目在文件/占位标签上会另开一个看不见的标签"
+        );
+        assert!(
+            body_of(src, "fn restore_tabs(").contains("layout_snapshot::active_only("),
+            "恢复没有只取活动标签"
+        );
+    }
+
+    /// F417:窗口里已经有标签时,拨通的普通连接**不许**长出第二个(看不见的)
+    /// 标签 —— 新内容交还收口,已有标签原样、仍是活动标签。空窗口照常开。
+    ///
+    /// 自证会变红:删掉 `place_tab_into` 里 `if !tabs.is_empty()` 那一段。
+    #[test]
+    fn a_plain_connect_never_grows_a_second_tab_f417() {
+        use super::place_tab_into;
+        let mut tabs = crate::shell::tabs::Tabs::default();
+        let (replaced, old) = place_tab_into(
+            &mut tabs,
+            None,
+            "a".into(),
+            Some(SessionId(1)),
+            restored_tab(1, 1),
+            true,
+        );
+        assert!(!replaced && old.is_none(), "空窗口该照常开标签");
+        let first = tabs.active().map(|t| t.id);
+
+        let (replaced, old) = place_tab_into(
+            &mut tabs,
+            None,
+            "b".into(),
+            Some(SessionId(2)),
+            restored_tab(2, 1),
+            true,
+        );
+        assert!(!replaced, "不该替换");
+        assert_eq!(
+            old.map(|t| t.title),
+            Some("b".to_string()),
+            "新内容该交还收口"
+        );
+        assert_eq!(tabs.len(), 1, "长出了第二个标签");
+        assert_eq!(tabs.active().map(|t| t.id), first);
     }
 
     /// F148/F153 实报(v0.1.169):恢复「2 个标签 · 3 块分屏」的现场,后台串行

@@ -206,6 +206,10 @@ pub fn head_text(when: &str, tabs: usize, panes: usize) -> String {
     if tabs <= 1 && panes <= 1 {
         return when.to_string();
     }
+    // F417:一个窗口只有一个标签,「1 个标签」同样没有信息量。
+    if tabs <= 1 {
+        return format!("{when} · {panes} 块分屏");
+    }
     if panes <= tabs {
         return format!("{when} · {tabs} 个标签");
     }
@@ -578,6 +582,12 @@ mod tests {
     #[test]
     fn a_single_pane_record_does_not_brag_about_its_counts() {
         assert_eq!(head_text("刚刚", 1, 1), "刚刚");
+    }
+
+    /// F417:单标签多分屏只报分屏数。
+    #[test]
+    fn a_single_tab_record_only_reports_its_panes_f417() {
+        assert_eq!(head_text("刚刚", 1, 3), "刚刚 · 3 块分屏");
     }
 
     #[test]

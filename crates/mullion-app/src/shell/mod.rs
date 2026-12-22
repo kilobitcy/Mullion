@@ -6,6 +6,7 @@ pub mod dial_plan;
 pub mod drawer;
 pub mod input_route;
 pub mod layout_snapshot;
+pub mod placement;
 pub mod restore_plan;
 pub mod session_map;
 pub mod store;
