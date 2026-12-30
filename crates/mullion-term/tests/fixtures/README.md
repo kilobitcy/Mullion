@@ -54,6 +54,7 @@
 | `tmux-client-wrapped-path` | **tmux 客户端流**:`script -q -c 'stty cols 40 rows 10; tmux -L f371 attach -t p'`(外层 `TERM=xterm-256color`),pane 里 `printf` 一行「中文冒号 + 长路径 + 中文」;去掉 `script` 首尾行,等长脱敏(主机名) | 40 列下 `设计文档：` 占 10 列,路径写满第 40 列后折到下一行行首;双击两半中的任一半都选出整条路径、不带中文冒号(F371) |
 | `tmux-client-wrapped-url` | **tmux 客户端流**:同 `tmux-client-wrapped-path` 的录法(`tmux -L f375`,`status off` 前的状态行也在流里),pane 里 `printf` 一行「`发布：` + 长 URL + `。`」;截在 detach 前(否则退出备用屏、内容没了),等长脱敏(主机名) | 40 列下 `发布：` 占 6 列,URL 写满第 40 列后折到下一行行首;双击两半任一半(含 `https` 那格)都选出整条带协议头的 URL,不带中文与句号(F375) |
 | `tmux-client-bell` | **tmux 客户端流**:`-f /dev/null` + `set-titles on`,80×24,两个 window 都跑 `sleep`,往后台 window 的 pane tty 写一个 `\a`;等长脱敏(主机名) | tmux 把后台 window 的 BEL 原样转给客户端(`bell-action any`);流里铃前后各有一条以 `\x07` 结尾的 OSC 0,不能算铃(F337) |
+| `codex-osc52-direct` / `codex-osc52-tmux` | Codex CLI 0.180.0,110×32,`!echo MULLION_SAMPLE` 后拖选输出中的 `MULLION`。直连与 tmux 3.7b(`mouse on`,`set-clipboard on`)各从外层 PTY 截取一条完整 OSC 52 | 直连目标为 `c`,tmux 目标留空,两者都要写入剪贴板(F418) |
 
 ## 规则
 

@@ -14,7 +14,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use vte::ansi::Processor;
 
 use crate::palette;
@@ -24,7 +24,7 @@ use crate::snapshot::{Cursor, CursorShape, GridSnapshot, Rgb, SnapCell};
 
 /// 收集 `Term` 发出的事件。共享缓冲,`Term` 持一份克隆。
 ///
-/// 四件事:
+/// 五件事:
 /// - `Event::PtyWrite` —— 需要回写对端的字节(**T1 红线**,漏了就是同步输出
 ///   探测无应答、全屏 TUI 闪、鼠标全废)。
 /// - `Event::Title` —— OSC 0/2 的窗口标题(⑥ 认 tmux 会话名那条腿)。
@@ -34,6 +34,7 @@ use crate::snapshot::{Cursor, CursorShape, GridSnapshot, Rgb, SnapCell};
 ///   上一条旧值,标题条上永久挂一个已经不存在的 tmux 会话名。
 /// - `Event::Bell` —— BEL(F337 待办)。**只认这个事件,不扫字节**:OSC 的
 ///   终止符也是 `\x07`,扫字节的话每次 cd / 改标题都算一声铃。
+/// - `Event::ClipboardStore` —— F418:OSC 52 写请求,是否准许由桌面端判定。
 #[derive(Clone, Default)]
 struct EventSink {
     buf: Arc<Mutex<Vec<u8>>>,
@@ -42,6 +43,7 @@ struct EventSink {
     /// F337:自上次 `take_bell` 以来响过铃没有。布尔而不是计数:一串铃和一声铃
     /// 对「这块 pane 有事找你」是同一个结论。
     bell: Arc<AtomicBool>,
+    clipboard: Arc<Mutex<Option<String>>>,
 }
 
 impl EventListener for EventSink {
@@ -57,7 +59,16 @@ impl EventListener for EventSink {
                 *self.title.lock().expect("title slot poisoned") = Some(String::new())
             }
             Event::Bell => self.bell.store(true, Ordering::Relaxed),
-            // 其余事件(剪贴板……)本项目还不用。
+            // 与 Codex CLI 的 OSC52_MAX_RAW_BYTES 对齐。Windows 文本以 NUL 结尾,
+            // 拒绝内嵌 NUL,避免写入的文字与实际能粘贴的文字不一致。
+            Event::ClipboardStore(ClipboardType::Clipboard, text)
+                if (1..=100_000).contains(&text.len()) && !text.contains('\0') =>
+            {
+                self.clipboard
+                    .lock()
+                    .expect("clipboard slot poisoned")
+                    .get_or_insert(text);
+            }
             _ => {}
         }
     }
@@ -181,6 +192,7 @@ impl Emulator {
         let sink = EventSink::default();
         let dims = GridSize { cols, rows };
         let config = Config {
+            osc52: Osc52::OnlyCopy,
             scrolling_history: clamp_history(history, cols, Self::HISTORY_BUDGET_BYTES),
             // F125:远端没发 DECSCUSR 时的形状。项目默认是**闪烁竖线**,
             // 不是 alacritty 的实心块 —— 这是用户明确要的默认。
@@ -395,6 +407,15 @@ impl Emulator {
     /// 取走并清空出站缓冲——这些字节必须回写 SSH channel(T1 红线)。
     pub fn take_pty_writes(&mut self) -> Vec<u8> {
         std::mem::take(&mut *self.sink.buf.lock().expect("pty-write buffer poisoned"))
+    }
+
+    /// F418:取走本轮第一条合法的 OSC 52 写请求。读取请求永不回写 PTY。
+    pub fn take_clipboard_store(&mut self) -> Option<String> {
+        self.sink
+            .clipboard
+            .lock()
+            .expect("clipboard slot poisoned")
+            .take()
     }
 
     /// F337:自上次调用以来响过铃没有,读即清。调用方必须排在
@@ -2017,6 +2038,31 @@ mod tests {
             "L249",
             "调小没有立刻收缩 —— 用户会以为'配了没反应'"
         );
+    }
+
+    #[test]
+    fn f418_osc52_rejects_reads_other_targets_and_invalid_text() {
+        let mut emu = Emulator::new(80, 24);
+        for osc in [
+            "c;?", ";?", "p;YQ==", "s;YQ==", "c;", "c;!!!", "c;/w==", "c;YQBi",
+        ] {
+            emu.feed(format!("\x1b]52;{osc}\x07").as_bytes());
+            assert_eq!(emu.take_clipboard_store(), None, "{osc}");
+            assert!(emu.take_pty_writes().is_empty());
+        }
+        emu.feed(b"\x1b]52;c;5Lit5paH\x1b\\");
+        assert_eq!(emu.take_clipboard_store().as_deref(), Some("中文"));
+    }
+
+    #[test]
+    fn f418_osc52_limits_decoded_bytes_and_keeps_only_one_copy() {
+        let mut emu = Emulator::new(80, 24);
+        let prefix = "YWFh".repeat(33_333); // 99,999 个 a
+        emu.feed(format!("\x1b]52;c;{prefix}YWE=\x07").as_bytes());
+        assert!(emu.take_clipboard_store().is_none());
+        emu.feed(format!("\x1b]52;c;{prefix}YQ==\x07\x1b]52;c;Yg==\x07").as_bytes());
+        assert_eq!(emu.take_clipboard_store().unwrap().len(), 100_000);
+        assert_eq!(emu.take_clipboard_store(), None);
     }
 
     /// F337:BEL 被记下,读一次即清。

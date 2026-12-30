@@ -406,6 +406,26 @@ fn tmux_forwards_a_background_window_bell_to_the_client() {
     assert!(emu.take_bell(), "tmux 客户端流里的 BEL 没被认出来");
 }
 
+#[test]
+fn f418_codex_osc52_survives_ssh_fragmentation_directly_and_through_tmux() {
+    for name in ["codex-osc52-direct", "codex-osc52-tmux"] {
+        let mut emu = Emulator::new(110, 32);
+        let bytes = fixture_bytes(name);
+        for byte in bytes {
+            assert_eq!(emu.take_clipboard_store(), None);
+            emu.feed(&[byte]);
+        }
+        assert_eq!(
+            emu.take_clipboard_store().as_deref(),
+            Some("MULLION"),
+            "{name}"
+        );
+        assert_eq!(emu.take_clipboard_store(), None);
+        assert!(!emu.take_bell());
+        assert!(emu.take_pty_writes().is_empty());
+    }
+}
+
 /// F375 的 fixture:40 列 tmux 客户端流,`发布：` 后跟一条写满右缘、折到下一行
 /// 的长 URL,句末全角句号。
 const WRAPPED_URL: &str = "tmux-client-wrapped-url";

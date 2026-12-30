@@ -1099,6 +1099,77 @@ struct RevealTarget {
     pane: Option<PaneId>,
 }
 
+/// F418:只有发往同一标签、分屏和主机的一对左键事件能触发一次远端复制。
+/// OSC 52 本身没有请求编号,用短时限容纳 SSH 往返和 tmux 的剪贴板转发。
+type CopySource = (u64, PaneId, usize);
+
+#[derive(Default)]
+enum RemoteCopy {
+    #[default]
+    Idle,
+    Pressed(CopySource),
+    Released(CopySource, Instant),
+}
+
+impl RemoteCopy {
+    fn reported(
+        &mut self,
+        event: mullion_term::keymap::MouseEvent,
+        generation: u64,
+        pane: &PaneState,
+        now: Instant,
+    ) {
+        use mullion_term::keymap::{MouseBtn::Left, MouseEvent};
+        let source = (generation, pane.id, pane.host_ix);
+        match event {
+            MouseEvent::Press(Left) => *self = Self::Pressed(source),
+            MouseEvent::Release(Left) => {
+                *self = match self {
+                    Self::Pressed(start) if *start == source => Self::Released(source, now),
+                    _ => Self::Idle,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// 同步块收口后排空所有 pane,后台请求不能留到切回前台后生效。
+    fn take(&mut self, tabs: &mut Tabs<TabContent>, focused: bool, now: Instant) -> Option<String> {
+        let active = tabs.active_index();
+        let mut result = None;
+        let mut keep = false;
+        for (ix, tab) in tabs.iter_mut().enumerate() {
+            let Some(t) = tab.content.as_terminal_mut() else {
+                continue;
+            };
+            let generation = t.ws.generation();
+            let focus = t.ws.focus();
+            for pane in t.ws.panes_mut_iter() {
+                let text = pane.emulator.take_clipboard_store();
+                if !focused || ix != active || pane.id != focus || !pane_is_connected(pane) {
+                    continue;
+                }
+                let source = (generation, pane.id, pane.host_ix);
+                keep = match self {
+                    Self::Pressed(start) => *start == source,
+                    Self::Released(start, at)
+                        if *start == source
+                            && now.duration_since(*at) <= Duration::from_secs(5) =>
+                    {
+                        result = text;
+                        result.is_none()
+                    }
+                    _ => false,
+                };
+            }
+        }
+        if !keep {
+            *self = Self::Idle;
+        }
+        result
+    }
+}
+
 /// F374:最近一次终端复制。
 #[derive(Debug, Clone)]
 struct TerminalCopy {
@@ -2846,6 +2917,7 @@ pub struct App {
     /// 终端捕获(见 `dragging` 那行的说明),松开必须配对发出去,否则对端
     /// 认为键一直按着。与 `dragging`(本地划选)互斥:上报了就不进划选。
     mouse_held: Option<mullion_term::keymap::MouseBtn>,
+    remote_copy: RemoteCopy,
     /// F15:最近一次上报的单元格。指针在同一格内移动不重复发。
     mouse_last_cell: Option<(u16, u16)>,
     /// F320:正在拖的抽屉分隔线 `(命中到的那条, 指针 y)`。与 `dragging`(划选)
@@ -3756,6 +3828,7 @@ impl App {
             auto_dial: None,
             dragging: false,
             mouse_held: None,
+            remote_copy: RemoteCopy::Idle,
             mouse_last_cell: None,
             divider_drag: None,
             egui_focus_before_drag: None,
@@ -10803,7 +10876,10 @@ impl App {
             (a.text.cell_w, a.text.cell_h),
             g.grid,
         );
-        let Some(pane) = self.active_ws_mut().and_then(Workspace::focused_mut) else {
+        let Some(ws) = active_ws_of(&self.tabs) else {
+            return false;
+        };
+        let Some(pane) = ws.focused() else {
             return false;
         };
         let Some(bytes) =
@@ -10811,7 +10887,10 @@ impl App {
         else {
             return false;
         };
-        let _ = pane.pty.write(bytes);
+        if pane.pty.write(bytes).is_ok() {
+            self.remote_copy
+                .reported(event, ws.generation(), pane, Instant::now());
+        }
         self.mouse_last_cell = Some(cell);
         true
     }
@@ -11808,6 +11887,13 @@ impl App {
         let now = self.now_ms();
         // F337-a:全部标签都泵,只有活动标签的收口决定要不要出帧。
         let flushed = pump_all_tabs(&mut self.tabs, now, Instant::now());
+        if let Some(text) =
+            self.remote_copy
+                .take(&mut self.tabs, self.window_focused, Instant::now())
+        {
+            self.clipboard.set(&text);
+            self.remember_terminal_copy(text);
+        }
         // F402:泵里 rx 关闭会把 pane 翻成 Reconnecting/Disconnected —— 它们离开 Windows 连接。
         self.win_link_sweep();
         // F337:结算待办。**必须在泵(含同步块收口)之后** —— 同步块里的铃
@@ -16824,10 +16910,23 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         diag::mark(diag::Stage::WindowEvent);
+        // F418:新操作(含 Shift 本地划选、点菜单)撤销上一轮尚未到达的复制。
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+        ) {
+            self.remote_copy = RemoteCopy::Idle;
+        }
         // F316 取证:输入法活动前后的每个按键(含释放、`Process`、`Dead`)都落日志。
         // 多行框里「组字回车后文字没了、光标落到第二行」在日志里看不到任何 Enter,
         // 要先弄清回车到底以什么形态到达,再谈修。
         if let WindowEvent::KeyboardInput { event: ke, .. } = &event {
+            if ke.state == ElementState::Pressed {
+                self.remote_copy = RemoteCopy::Idle;
+            }
             if self.egui_ime_guard.near_ime(Instant::now()) {
                 log::debug!(
                     target: "mullion",
@@ -17088,6 +17187,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.restore_egui_focus_after_drag();
                     // F15:同理,失焦就当上报中的按键松开了(补发松开,别让对端卡在按住)。
                     self.mouse_release_report_any();
+                    self.remote_copy = RemoteCopy::Idle; // 补发的松开不能触发复制。
                 }
             }
             WindowEvent::Occluded(occluded) => {
@@ -32376,6 +32476,102 @@ mod tests {
             leaf_detach: Vec::new(),
             pending_reveal: None,
         }))
+    }
+
+    #[test]
+    fn f418_osc52_copies_once_after_a_remote_left_release_even_across_sync_flush() {
+        use crate::shell::workspace::tests_support::ws_with;
+        use mullion_term::keymap::{MouseBtn::Left, MouseEvent::*};
+        let (ws, probes) = ws_with(2);
+        let mut tabs = Tabs::default();
+        tabs.open("fg".into(), None, terminal_tab_of(ws));
+        let now = Instant::now();
+        let mut copy = super::RemoteCopy::default();
+        let osc = b"\x1b]52;c;YQ==\x07";
+        probes[0].tx.try_send(osc.to_vec()).unwrap();
+        pump_all_tabs(&mut tabs, 0, now);
+        assert_eq!(copy.take(&mut tabs, true, now), None, "没有操作");
+        let ws = active_ws_of(&tabs).unwrap();
+        let pane = ws.focused().unwrap();
+        for event in [Press(Left), Drag(Left), Release(Left)] {
+            copy.reported(event, ws.generation(), pane, now);
+        }
+        assert_eq!(copy.take(&mut tabs, true, now), None, "先前的请求不能补写");
+        probes[1].tx.try_send(osc.to_vec()).unwrap();
+        probes[0]
+            .tx
+            .try_send(b"\x1b[?2026h\x1b]52;;5Lit5paH\x07".to_vec())
+            .unwrap();
+        pump_all_tabs(&mut tabs, 0, now);
+        assert_eq!(
+            copy.take(&mut tabs, true, now),
+            None,
+            "别的分屏不能借用这次松键"
+        );
+        let later = now + std::time::Duration::from_secs(1);
+        pump_all_tabs(&mut tabs, 1000, later);
+        assert_eq!(copy.take(&mut tabs, true, later).as_deref(), Some("中文"));
+        probes[0].tx.try_send(osc.to_vec()).unwrap();
+        pump_all_tabs(&mut tabs, 1000, later);
+        assert_eq!(
+            copy.take(&mut tabs, true, later),
+            None,
+            "同一次松键只写一次"
+        );
+    }
+
+    #[test]
+    fn f418_osc52_requires_a_live_matching_gesture_and_foreground_pane() {
+        use crate::shell::workspace::tests_support::ws_with;
+        use mullion_term::keymap::{MouseBtn::*, MouseEvent::*};
+        let now = Instant::now();
+        for case in [
+            "no_press",
+            "held",
+            "middle",
+            "changed",
+            "blur",
+            "expired",
+            "disconnected",
+            "tab",
+            "ok",
+        ] {
+            let (ws, probes) = ws_with(2);
+            let mut copy = super::RemoteCopy::default();
+            let btn = if case == "middle" { Middle } else { Left };
+            let pane = ws.focused().unwrap();
+            if case != "no_press" {
+                copy.reported(Press(btn), ws.generation(), pane, now);
+            }
+            if case != "held" {
+                copy.reported(Release(btn), ws.generation(), pane, now);
+            }
+            let mut tabs = Tabs::default();
+            tabs.open("fg".into(), None, terminal_tab_of(ws));
+            let ws = super::active_ws_mut_of(&mut tabs).unwrap();
+            match case {
+                "changed" => ws.set_focus(PaneId(2)),
+                "disconnected" => {
+                    ws.focused_mut().unwrap().status =
+                        crate::shell::workspace::PaneStatus::Disconnected
+                }
+                "tab" => {
+                    tabs.open("other".into(), None, second_terminal_tab(22));
+                }
+                _ => {}
+            }
+            for probe in &probes {
+                probe.tx.try_send(b"\x1b]52;c;YQ==\x07".to_vec()).unwrap();
+            }
+            let at = if case == "expired" {
+                now + std::time::Duration::from_secs(6)
+            } else {
+                now
+            };
+            pump_all_tabs(&mut tabs, 0, at);
+            let actual = copy.take(&mut tabs, case != "blur", at);
+            assert_eq!(actual.as_deref(), (case == "ok").then_some("a"), "{case}");
+        }
     }
 
     /// **F337-a / T1**:后台标签的 pane 也要排空 rx、回写 PtyWrite。
